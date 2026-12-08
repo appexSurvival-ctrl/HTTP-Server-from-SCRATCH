@@ -4,3 +4,4 @@ __pycache__/
 generate_ppt.py
 .venv/
 venv/
+files/
