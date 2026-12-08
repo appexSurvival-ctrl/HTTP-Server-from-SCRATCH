@@ -3,13 +3,14 @@
 Supports all 13 core HTTP/1.1 stages plus production scaling upgrades:
   - Dual concurrency engines: bounded ThreadPoolExecutor OR single-thread selectors event loop
   - Built-in live Web Dashboard (GET / with browser Accept: text/html, or GET /dashboard)
-  - Live JSON telemetry API (GET /api/stats)
+  - File management & telemetry APIs (GET /api/stats, GET /api/files, DELETE /files/<name>)
   - Static web asset MIME types (.html, .css, .js, .json, .svg, .png, .jpg, .ico)
-  - HEAD method, ETag + 304 Not Modified, Byte-Range 206 Partial Content / 416
-  - In-memory LRU file cache with mtime invalidation
-  - Transfer-Encoding: chunked request body decoding
-  - Security & hardening: header/body limits (431/413), sliding-window rate limiter (429),
-    path-traversal guard (403), Keep-Alive limits, and optional TLS/HTTPS (--tls-cert/--tls-key)
+  - RFC 9112 compliance: Host validation, Date, Last-Modified, If-Modified-Since, ETag (304),
+    Expect: 100-continue, Accept-Encoding q-value negotiation, HEAD, Byte-Range (206/416),
+    and Transfer-Encoding: chunked request decoding & response streaming (/stream)
+  - In-memory LRU file cache with pre-compressed gzip variant & mtime invalidation
+  - Security & hardening: header/body limits (431/413), pruning sliding-window rate limiter (429),
+    path-traversal guard (403), Keep-Alive limits, and optional TLS/HTTPS in both engines
 """
 
 from __future__ import annotations
@@ -27,8 +28,9 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
 from dashboard import DASHBOARD_HTML
@@ -45,6 +47,7 @@ CACHE_MAX_ENTRIES = 64
 CACHE_MAX_FILE_BYTES = 1024 * 1024
 
 STATUS_REASONS = {
+    100: "Continue",
     200: "OK",
     201: "Created",
     206: "Partial Content",
@@ -73,6 +76,8 @@ WEB_MIME_TYPES = {
     ".ico": "image/x-icon",
 }
 
+NON_COMPRESSIBLE_MIMES = {"image/png", "image/jpeg", "image/x-icon"}
+
 
 class HttpProtocolError(Exception):
     """Raised when an incoming HTTP request violates protocol or size limits."""
@@ -99,15 +104,19 @@ class HttpResponseData:
     content_type: Optional[str] = None
     extra_headers: List[Tuple[str, str]] = field(default_factory=list)
     is_head: bool = False
+    compressible: bool = True
+    precompressed_gzip: Optional[bytes] = None
+    chunked_parts: Optional[List[bytes]] = None
 
 
 class ServerMetrics:
     """Thread-safe telemetry collector exposed via GET /api/stats."""
 
-    def __init__(self, mode: str, tls_enabled: bool) -> None:
+    def __init__(self, mode: str, tls_enabled: bool, access_log: bool = False) -> None:
         self._lock = threading.Lock()
         self.mode = mode
         self.tls = tls_enabled
+        self.access_log = access_log
         self.total_connections = 0
         self.active_connections = 0
         self.total_requests = 0
@@ -133,6 +142,8 @@ class ServerMetrics:
         status: int,
         client_ip: str,
         reused_socket: bool,
+        bytes_sent: int = 0,
+        latency_ms: float = 0.0,
         gzip_saved: int = 0,
     ) -> None:
         with self._lock:
@@ -143,8 +154,17 @@ class ServerMetrics:
                 self.gzip_responses += 1
                 self.gzip_bytes_saved += gzip_saved
             self.recent_requests.append(
-                {"method": method, "path": path, "status": status, "client": client_ip}
+                {
+                    "method": method,
+                    "path": path,
+                    "status": status,
+                    "client": client_ip,
+                    "bytes": bytes_sent,
+                    "latency_ms": round(latency_ms, 2),
+                }
             )
+        if self.access_log:
+            print(f"{client_ip} {method} {path} -> {status} ({bytes_sent}B, {latency_ms:.2f}ms)")
 
     def on_cache_hit(self) -> None:
         with self._lock:
@@ -166,32 +186,54 @@ class ServerMetrics:
             }
 
 
+@dataclass
+class _CachedFileEntry:
+    mtime_ns: int
+    size: int
+    data: bytes
+    etag: str
+    last_modified: str
+    gzip_data: Optional[bytes] = None
+
+
 class FileCache:
-    """Thread-safe bounded LRU cache for static files with mtime validation."""
+    """Thread-safe bounded LRU cache for static files with mtime validation & gzip variant."""
 
     def __init__(self, max_entries: int = CACHE_MAX_ENTRIES) -> None:
         self._lock = threading.Lock()
         self._max_entries = max_entries
-        self._store: OrderedDict[Path, Tuple[int, int, bytes, str]] = OrderedDict()
+        self._store: OrderedDict[Path, _CachedFileEntry] = OrderedDict()
 
-    def get_or_load(self, path: Path) -> Tuple[bytes, str, bool]:
+    def get_or_load(self, path: Path, want_gzip: bool = False) -> Tuple[bytes, str, str, Optional[bytes], bool]:
         stat = path.stat()
-        key = path
+        mtime_s = int(stat.st_mtime_ns // 1_000_000_000)
         with self._lock:
-            cached = self._store.get(key)
-            if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-                self._store.move_to_end(key)
-                return cached[2], cached[3], True
+            entry = self._store.get(path)
+            if entry is not None and entry.mtime_ns == stat.st_mtime_ns and entry.size == stat.st_size:
+                self._store.move_to_end(path)
+                if want_gzip and entry.gzip_data is None:
+                    entry.gzip_data = gzip.compress(entry.data)
+                return entry.data, entry.etag, entry.last_modified, entry.gzip_data if want_gzip else None, True
 
         data = path.read_bytes()
         etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+        last_mod = formatdate(mtime_s, usegmt=True)
+        gzip_data = gzip.compress(data) if want_gzip and len(data) <= CACHE_MAX_FILE_BYTES else None
+
         if len(data) <= CACHE_MAX_FILE_BYTES:
             with self._lock:
-                self._store[key] = (stat.st_mtime_ns, stat.st_size, data, etag)
-                self._store.move_to_end(key)
+                self._store[path] = _CachedFileEntry(
+                    mtime_ns=stat.st_mtime_ns,
+                    size=stat.st_size,
+                    data=data,
+                    etag=etag,
+                    last_modified=last_mod,
+                    gzip_data=gzip_data,
+                )
+                self._store.move_to_end(path)
                 if len(self._store) > self._max_entries:
                     self._store.popitem(last=False)
-        return data, etag, False
+        return data, etag, last_mod, gzip_data, False
 
     def invalidate(self, path: Path) -> None:
         with self._lock:
@@ -199,12 +241,13 @@ class FileCache:
 
 
 class RateLimiter:
-    """Thread-safe per-IP sliding-window rate limiter."""
+    """Thread-safe per-IP sliding-window rate limiter with stale-IP pruning."""
 
     def __init__(self, max_per_second: int = 0) -> None:
         self._max = max_per_second
         self._lock = threading.Lock()
         self._hits: Dict[str, Deque[float]] = defaultdict(deque)
+        self._calls = 0
 
     def allow(self, client_ip: str) -> bool:
         if self._max <= 0:
@@ -212,6 +255,9 @@ class RateLimiter:
         now = time.monotonic()
         cutoff = now - 1.0
         with self._lock:
+            self._calls += 1
+            if self._calls % 128 == 0:
+                self.prune_stale(cutoff)
             q = self._hits[client_ip]
             while q and q[0] < cutoff:
                 q.popleft()
@@ -220,12 +266,22 @@ class RateLimiter:
             q.append(now)
             return True
 
+    def prune_stale(self, cutoff: Optional[float] = None) -> int:
+        """Remove client buckets with no activity since cutoff; returns pruned count."""
+        limit = (time.monotonic() - 1.0) if cutoff is None else cutoff
+        removed = 0
+        for ip in list(self._hits.keys()):
+            q = self._hits[ip]
+            while q and q[0] < limit:
+                q.popleft()
+            if not q:
+                del self._hits[ip]
+                removed += 1
+        return removed
+
 
 def _decode_chunked_from_buffer(buf: bytearray) -> Optional[Tuple[bytes, int]]:
-    """Try decoding a Transfer-Encoding: chunked body from buf.
-
-    Returns (decoded_bytes, consumed_len) if complete, or None if more bytes needed.
-    """
+    """Try decoding a Transfer-Encoding: chunked body from buf."""
     pos = 0
     out = bytearray()
     while True:
@@ -259,22 +315,7 @@ def _decode_chunked_from_buffer(buf: bytearray) -> Optional[Tuple[bytes, int]]:
         pos += chunk_size + 2
 
 
-def try_parse_request_from_buffer(buf: bytearray) -> Optional[HttpRequest]:
-    """Attempt to parse one full HTTP/1.1 request from buf, consuming bytes on success.
-
-    Returns None when more socket bytes are needed. Raises HttpProtocolError on invalid input.
-    """
-    head_end = buf.find(b"\r\n\r\n")
-    if head_end == -1:
-        if len(buf) > MAX_HEADER_BYTES:
-            raise HttpProtocolError(431, "Request Header Fields Too Large")
-        return None
-    if head_end > MAX_HEADER_BYTES:
-        raise HttpProtocolError(431, "Request Header Fields Too Large")
-
-    raw_head = bytes(buf[:head_end])
-    body_start = head_end + 4
-
+def _parse_headers_block(raw_head: bytes) -> Tuple[str, str, str, Dict[str, str]]:
     lines = raw_head.split(b"\r\n")
     if not lines or not lines[0]:
         raise HttpProtocolError(400, "Empty request line")
@@ -301,6 +342,31 @@ def try_parse_request_from_buffer(buf: bytearray) -> Optional[HttpRequest]:
         val = value.strip()
         headers[key] = f"{headers[key]}, {val}" if key in headers else val
 
+    if version == "HTTP/1.1" and "host" not in headers:
+        raise HttpProtocolError(400, "Missing required Host header")
+    return method.upper(), target, version, headers
+
+
+def try_parse_request_from_buffer(
+    buf: bytearray,
+    on_100_continue: Optional[Callable[[], None]] = None,
+) -> Optional[HttpRequest]:
+    """Attempt to parse one full HTTP/1.1 request from buf, consuming bytes on success."""
+    head_end = buf.find(b"\r\n\r\n")
+    if head_end == -1:
+        if len(buf) > MAX_HEADER_BYTES:
+            raise HttpProtocolError(431, "Request Header Fields Too Large")
+        return None
+    if head_end > MAX_HEADER_BYTES:
+        raise HttpProtocolError(431, "Request Header Fields Too Large")
+
+    raw_head = bytes(buf[:head_end])
+    body_start = head_end + 4
+    method, target, version, headers = _parse_headers_block(raw_head)
+
+    if on_100_continue is not None and headers.get("expect", "").lower() == "100-continue":
+        on_100_continue()
+
     transfer_encoding = headers.get("transfer-encoding", "").lower()
     if "chunked" in transfer_encoding:
         chunked_view = bytearray(buf[body_start:])
@@ -326,19 +392,21 @@ def try_parse_request_from_buffer(buf: bytearray) -> Optional[HttpRequest]:
         body = bytes(buf[body_start : body_start + content_length])
         del buf[: body_start + content_length]
 
-    return HttpRequest(
-        method=method.upper(),
-        target=target,
-        version=version,
-        headers=headers,
-        body=body,
-    )
+    return HttpRequest(method=method, target=target, version=version, headers=headers, body=body)
 
 
 def parse_request_blocking(conn: socket.socket, buf: bytearray) -> Optional[HttpRequest]:
     """Read from a blocking socket until one complete HttpRequest is parsed or EOF."""
+    sent_continue = False
+
+    def send_100() -> None:
+        nonlocal sent_continue
+        if not sent_continue:
+            sent_continue = True
+            conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+
     while True:
-        req = try_parse_request_from_buffer(buf)
+        req = try_parse_request_from_buffer(buf, on_100_continue=send_100)
         if req is not None:
             return req
         chunk = conn.recv(BUFFER_SIZE)
@@ -350,14 +418,36 @@ def parse_request_blocking(conn: socket.socket, buf: bytearray) -> Optional[Http
 
 
 def select_encoding(accept_encoding: Optional[str]) -> Optional[str]:
-    """Select the first supported compression scheme from Accept-Encoding."""
+    """Select supported encoding from Accept-Encoding respecting q-weights (rejecting q=0)."""
     if not accept_encoding:
         return None
+    best_q = 0.0
     for raw_item in accept_encoding.split(","):
-        scheme = raw_item.split(";", 1)[0].strip().lower()
-        if scheme == "gzip":
-            return "gzip"
-    return None
+        parts = [p.strip() for p in raw_item.split(";")]
+        scheme = parts[0].lower()
+        q_val = 1.0
+        for param in parts[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q_val = float(param[2:])
+                except ValueError:
+                    q_val = 0.0
+        if scheme == "gzip" and q_val > best_q:
+            best_q = q_val
+    return "gzip" if best_q > 0.0 else None
+
+
+def encode_chunked_body(parts: List[bytes]) -> bytes:
+    """Encode a list of byte chunks into HTTP/1.1 Transfer-Encoding: chunked format."""
+    out = bytearray()
+    for part in parts:
+        if not part:
+            continue
+        out.extend(f"{len(part):x}\r\n".encode("ascii"))
+        out.extend(part)
+        out.extend(b"\r\n")
+    out.extend(b"0\r\n\r\n")
+    return bytes(out)
 
 
 def build_response(
@@ -367,22 +457,30 @@ def build_response(
 ) -> Tuple[bytes, int]:
     """Serialize an HttpResponseData into wire bytes and return (raw_bytes, gzip_bytes_saved)."""
     reason = STATUS_REASONS.get(resp.status_code, "Unknown")
-    headers: List[Tuple[str, str]] = list(resp.extra_headers)
-    payload = resp.body
+    headers: List[Tuple[str, str]] = [("Date", formatdate(usegmt=True)), *resp.extra_headers]
     gzip_saved = 0
 
-    encoding = select_encoding(accept_encoding)
-    if encoding == "gzip" and (resp.body or resp.content_type is not None) and resp.status_code != 304:
-        compressed = gzip.compress(resp.body)
-        gzip_saved = max(0, len(resp.body) - len(compressed))
-        payload = compressed
-        headers.append(("Content-Encoding", "gzip"))
+    if resp.chunked_parts is not None and not resp.is_head:
+        headers.append(("Transfer-Encoding", "chunked"))
+        if resp.content_type is not None:
+            headers.append(("Content-Type", resp.content_type))
+        wire_body = encode_chunked_body(resp.chunked_parts)
+    else:
+        payload = resp.body
+        encoding = select_encoding(accept_encoding) if resp.compressible else None
+        if encoding == "gzip" and (resp.body or resp.content_type is not None) and resp.status_code != 304:
+            compressed = resp.precompressed_gzip if resp.precompressed_gzip is not None else gzip.compress(resp.body)
+            gzip_saved = max(0, len(resp.body) - len(compressed))
+            payload = compressed
+            headers.append(("Content-Encoding", "gzip"))
 
-    if resp.content_type is not None:
-        headers.append(("Content-Type", resp.content_type))
+        if resp.content_type is not None:
+            headers.append(("Content-Type", resp.content_type))
 
-    if payload or resp.content_type is not None:
-        headers.append(("Content-Length", str(len(payload))))
+        if payload or resp.content_type is not None:
+            headers.append(("Content-Length", str(len(payload))))
+
+        wire_body = b"" if resp.is_head else payload
 
     if close_connection:
         headers.append(("Connection", "close"))
@@ -392,7 +490,6 @@ def build_response(
     status_line = f"HTTP/1.1 {resp.status_code} {reason}\r\n"
     header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers)
     head = (status_line + header_lines + "\r\n").encode("ascii")
-    wire_body = b"" if resp.is_head else payload
     return head + wire_body, gzip_saved
 
 
@@ -443,6 +540,16 @@ def parse_byte_range(range_header: str, total_size: int) -> Optional[Tuple[int, 
     return start, min(end, total_size - 1)
 
 
+def _matches_if_modified_since(ims_header: Optional[str], mtime_ns: int) -> bool:
+    if not ims_header:
+        return False
+    try:
+        ims_dt = parsedate_to_datetime(ims_header)
+        return int(mtime_ns // 1_000_000_000) <= int(ims_dt.timestamp())
+    except (TypeError, ValueError):
+        return False
+
+
 def route_request(
     request: HttpRequest,
     files_dir: Optional[Path],
@@ -473,6 +580,34 @@ def route_request(
         payload = json.dumps(metrics.snapshot()).encode("utf-8")
         return HttpResponseData(200, payload, "application/json; charset=utf-8", is_head=is_head)
 
+    if path == "/api/files":
+        if effective_method != "GET":
+            return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD")])
+        items = []
+        if files_dir is not None and files_dir.is_dir():
+            for entry in sorted(files_dir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.is_file():
+                    st = entry.stat()
+                    items.append(
+                        {
+                            "name": entry.name,
+                            "size": st.st_size,
+                            "mime_type": detect_mime_type(entry),
+                            "modified": formatdate(st.st_mtime, usegmt=True),
+                        }
+                    )
+        return HttpResponseData(200, json.dumps(items).encode("utf-8"), "application/json; charset=utf-8", is_head=is_head)
+
+    if path == "/stream":
+        if effective_method != "GET":
+            return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD")])
+        chunks = [
+            b"chunk-1: raw TCP framing\n",
+            b"chunk-2: Transfer-Encoding chunked\n",
+            b"chunk-3: zero-framework streaming\n",
+        ]
+        return HttpResponseData(200, content_type="text/plain; charset=utf-8", is_head=is_head, chunked_parts=chunks)
+
     if path.startswith("/echo/"):
         if effective_method != "GET":
             return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD")])
@@ -496,15 +631,43 @@ def route_request(
         if effective_method == "GET":
             if not file_path.is_file():
                 return HttpResponseData(404, is_head=is_head)
-            data, etag, hit = cache.get_or_load(file_path)
+
+            mime_type = detect_mime_type(file_path)
+            compressible = mime_type not in NON_COMPRESSIBLE_MIMES
+            want_gzip = compressible and (select_encoding(request.headers.get("accept-encoding")) == "gzip")
+            stat = file_path.stat()
+
+            # Fast path for partial Range requests on uncached huge files
+            if "range" in request.headers and stat.st_size > CACHE_MAX_FILE_BYTES:
+                byte_range = parse_byte_range(request.headers["range"], stat.st_size)
+                if byte_range is None:
+                    return HttpResponseData(416, extra_headers=[("Content-Range", f"bytes */{stat.st_size}")], is_head=is_head)
+                start, end = byte_range
+                with file_path.open("rb") as f:
+                    f.seek(start)
+                    sliced = f.read(end - start + 1)
+                return HttpResponseData(
+                    206,
+                    sliced,
+                    mime_type,
+                    extra_headers=[("Accept-Ranges", "bytes"), ("Content-Range", f"bytes {start}-{end}/{stat.st_size}")],
+                    is_head=is_head,
+                    compressible=compressible,
+                )
+
+            data, etag, last_mod, pre_gz, hit = cache.get_or_load(
+                file_path, want_gzip=(want_gzip and "range" not in request.headers)
+            )
             if hit:
                 metrics.on_cache_hit()
 
-            mime_type = detect_mime_type(file_path)
-            if request.headers.get("if-none-match") == etag:
-                return HttpResponseData(304, extra_headers=[("ETag", etag)], is_head=is_head)
+            cond_headers = [("ETag", etag), ("Last-Modified", last_mod)]
+            if request.headers.get("if-none-match") == etag or _matches_if_modified_since(
+                request.headers.get("if-modified-since"), stat.st_mtime_ns
+            ):
+                return HttpResponseData(304, extra_headers=cond_headers, is_head=is_head)
 
-            base_headers = [("ETag", etag), ("Accept-Ranges", "bytes")]
+            base_headers = [*cond_headers, ("Accept-Ranges", "bytes")]
             if "range" in request.headers:
                 byte_range = parse_byte_range(request.headers["range"], len(data))
                 if byte_range is None:
@@ -521,8 +684,17 @@ def route_request(
                     mime_type,
                     extra_headers=base_headers + [("Content-Range", f"bytes {start}-{end}/{len(data)}")],
                     is_head=is_head,
+                    compressible=compressible,
                 )
-            return HttpResponseData(200, data, mime_type, extra_headers=base_headers, is_head=is_head)
+            return HttpResponseData(
+                200,
+                data,
+                mime_type,
+                extra_headers=base_headers,
+                is_head=is_head,
+                compressible=compressible,
+                precompressed_gzip=pre_gz,
+            )
 
         if method == "POST":
             file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -530,7 +702,18 @@ def route_request(
             cache.invalidate(file_path)
             return HttpResponseData(201)
 
-        return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD, POST")])
+        if method == "DELETE":
+            if not file_path.is_file():
+                return HttpResponseData(404)
+            file_path.unlink()
+            cache.invalidate(file_path)
+            return HttpResponseData(
+                200,
+                json.dumps({"deleted": filename}).encode("utf-8"),
+                "application/json; charset=utf-8",
+            )
+
+        return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD, POST, DELETE")])
 
     return HttpResponseData(404, is_head=is_head)
 
@@ -558,6 +741,7 @@ def process_request(
     rate_limiter: RateLimiter,
 ) -> Tuple[bytes, bool]:
     """Process one parsed HttpRequest through rate limiter, router, and serializer."""
+    t0 = time.perf_counter()
     path = request.target.split("?", 1)[0]
     if not rate_limiter.allow(client_ip):
         resp_data = HttpResponseData(
@@ -567,7 +751,8 @@ def process_request(
             extra_headers=[("Retry-After", "1")],
         )
         raw_resp, _ = build_response(resp_data, close_connection=True)
-        metrics.on_request(request.method, path, 429, client_ip, requests_on_socket > 0)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        metrics.on_request(request.method, path, 429, client_ip, requests_on_socket > 0, len(raw_resp), latency_ms)
         return raw_resp, True
 
     close_conn = should_close_connection(request, requests_on_socket + 1)
@@ -577,12 +762,15 @@ def process_request(
         accept_encoding=request.headers.get("accept-encoding"),
         close_connection=close_conn,
     )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
     metrics.on_request(
         request.method,
         path,
         resp_data.status_code,
         client_ip,
         reused_socket=(requests_on_socket > 0),
+        bytes_sent=len(raw_resp),
+        latency_ms=latency_ms,
         gzip_saved=gzip_saved,
     )
     return raw_resp, close_conn
@@ -591,12 +779,14 @@ def process_request(
 class _SelectorClientState:
     """Per-connection non-blocking state for selectors event-loop mode."""
 
-    def __init__(self, conn: socket.socket, client_ip: str) -> None:
+    def __init__(self, conn: socket.socket, client_ip: str, tls_handshaked: bool) -> None:
         self.conn = conn
         self.client_ip = client_ip
+        self.tls_handshaked = tls_handshaked
         self.in_buf = bytearray()
         self.out_buf = bytearray()
         self.requests_handled = 0
+        self.sent_100_continue = False
         self.close_after_write = False
         self.last_active = time.monotonic()
 
@@ -614,6 +804,7 @@ class HttpServer:
         rate_limit: int = 0,
         tls_cert: Optional[str | Path] = None,
         tls_key: Optional[str | Path] = None,
+        access_log: bool = False,
     ) -> None:
         if mode not in ("threadpool", "selector"):
             raise ValueError("mode must be 'threadpool' or 'selector'")
@@ -631,7 +822,7 @@ class HttpServer:
             ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
             self.ssl_context = ctx
 
-        self.metrics = ServerMetrics(mode=mode, tls_enabled=self.ssl_context is not None)
+        self.metrics = ServerMetrics(mode=mode, tls_enabled=self.ssl_context is not None, access_log=access_log)
         self._server_socket: Optional[socket.socket] = None
         self._running = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
@@ -739,6 +930,9 @@ class HttpServer:
                         self._selector_accept(sel, srv, states)
                     else:
                         state: _SelectorClientState = key.data
+                        if not state.tls_handshaked:
+                            self._selector_tls_handshake(sel, states, state)
+                            continue
                         if mask & selectors.EVENT_READ:
                             self._selector_read(sel, states, state)
                         if state.conn in states and (mask & selectors.EVENT_WRITE):
@@ -768,15 +962,35 @@ class HttpServer:
                 break
 
             try:
+                tls_ready = self.ssl_context is None
                 if self.ssl_context is not None:
                     conn = self.ssl_context.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
                 conn.setblocking(False)
-                state = _SelectorClientState(conn, addr[0])
+                state = _SelectorClientState(conn, addr[0], tls_handshaked=tls_ready)
                 states[conn] = state
                 self.metrics.on_connect()
                 sel.register(conn, selectors.EVENT_READ, data=state)
             except OSError:
                 conn.close()
+
+    def _selector_tls_handshake(
+        self,
+        sel: selectors.DefaultSelector,
+        states: Dict[socket.socket, _SelectorClientState],
+        state: _SelectorClientState,
+    ) -> None:
+        try:
+            assert isinstance(state.conn, ssl.SSLSocket)
+            state.conn.do_handshake()
+            state.tls_handshaked = True
+            state.last_active = time.monotonic()
+            sel.modify(state.conn, selectors.EVENT_READ, data=state)
+        except ssl.SSLWantReadError:
+            sel.modify(state.conn, selectors.EVENT_READ, data=state)
+        except ssl.SSLWantWriteError:
+            sel.modify(state.conn, selectors.EVENT_READ | selectors.EVENT_WRITE, data=state)
+        except (ssl.SSLError, OSError):
+            self._selector_close(sel, states, state)
 
     def _selector_read(
         self,
@@ -802,9 +1016,14 @@ class HttpServer:
             state.in_buf.extend(chunk)
             state.last_active = time.monotonic()
 
+        def queue_100() -> None:
+            if not state.sent_100_continue:
+                state.sent_100_continue = True
+                state.out_buf.extend(b"HTTP/1.1 100 Continue\r\n\r\n")
+
         while True:
             try:
-                req = try_parse_request_from_buffer(state.in_buf)
+                req = try_parse_request_from_buffer(state.in_buf, on_100_continue=queue_100)
             except HttpProtocolError as exc:
                 err_bytes, _ = build_response(
                     HttpResponseData(exc.status_code, exc.message.encode("utf-8"), "text/plain"),
@@ -817,6 +1036,7 @@ class HttpServer:
             if req is None:
                 break
 
+            state.sent_100_continue = False
             raw_resp, close_conn = process_request(
                 req,
                 state.client_ip,
@@ -915,7 +1135,7 @@ class HttpServer:
             self._executor = None
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Scalable HTTP/1.1 Server built from scratch")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 4221)")
@@ -930,7 +1150,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rate-limit", type=int, default=0, help="Max req/sec per IP (0 = unlimited)")
     parser.add_argument("--tls-cert", default=None, help="Optional TLS certificate PEM path for HTTPS")
     parser.add_argument("--tls-key", default=None, help="Optional TLS private key PEM path for HTTPS")
-    return parser.parse_args()
+    parser.add_argument("--access-log", action="store_true", help="Print per-request access logs")
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -946,6 +1167,7 @@ def main() -> None:
         rate_limit=args.rate_limit,
         tls_cert=args.tls_cert,
         tls_key=args.tls_key,
+        access_log=args.access_log,
     )
     server.serve_forever()
 
