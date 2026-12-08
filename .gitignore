@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.pptx
+generate_ppt.py
+.venv/
+venv/
