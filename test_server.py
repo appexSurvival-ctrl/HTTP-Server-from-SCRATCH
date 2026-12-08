@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from typing import Dict, Tuple
 
-from server import HttpServer, MAX_BODY_BYTES, MAX_HEADER_BYTES
+from server import HttpServer, MAX_BODY_BYTES, MAX_HEADER_BYTES, RateLimiter, parse_args
 
 
 def recv_http_response(
@@ -44,6 +44,29 @@ def recv_http_response(
 
     if is_head or status_code == 304:
         return status_code, reason, headers, b""
+
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        out = bytearray()
+        pos = 0
+        while True:
+            while b"\r\n" not in rest[pos:]:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                rest.extend(chunk)
+            crlf = rest.index(b"\r\n", pos)
+            size = int(bytes(rest[pos:crlf]).decode("ascii"), 16)
+            pos = crlf + 2
+            if size == 0:
+                break
+            while len(rest) < pos + size + 2:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                rest.extend(chunk)
+            out.extend(rest[pos : pos + size])
+            pos += size + 2
+        return status_code, reason, headers, bytes(out)
 
     content_length = int(headers.get("content-length", "0"))
     while len(rest) < content_length:
@@ -320,6 +343,92 @@ class CoreStagesMixin:
             st_431, _, _, _ = recv_http_response(sock)
             self.assertEqual(st_431, 431)
 
+    def test_17_rfc_fixes_host_qvalues_expect_100_and_last_modified(self) -> None:
+        # Missing Host on HTTP/1.1 -> 400 Bad Request
+        with self._connect() as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n")
+            st_400, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_400, 400)
+
+        with self._connect() as sock:
+            # Accept-Encoding: gzip;q=0 should NOT compress
+            sock.sendall(
+                b"GET /echo/no-compress HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip;q=0\r\n\r\n"
+            )
+            st_q0, _, hdrs_q0, body_q0 = recv_http_response(sock)
+            self.assertEqual((st_q0, body_q0), (200, b"no-compress"))
+            self.assertNotIn("content-encoding", hdrs_q0)
+            self.assertIn("date", hdrs_q0)
+
+            # Accept-Encoding: gzip;q=0.8 should compress
+            sock.sendall(
+                b"GET /echo/yes-compress HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip;q=0.8\r\n\r\n"
+            )
+            st_q8, _, hdrs_q8, body_q8 = recv_http_response(sock)
+            self.assertEqual(st_q8, 200)
+            self.assertEqual(hdrs_q8.get("content-encoding"), "gzip")
+            self.assertEqual(gzip.decompress(body_q8), b"yes-compress")
+
+            # Already-compressed image (.png) should NOT be gzipped
+            (self.files_path / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            sock.sendall(
+                b"GET /files/img.png HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n"
+            )
+            st_png, _, hdrs_png, _ = recv_http_response(sock)
+            self.assertEqual(st_png, 200)
+            self.assertEqual(hdrs_png.get("content-type"), "image/png")
+            self.assertNotIn("content-encoding", hdrs_png)
+            last_mod = hdrs_png["last-modified"]
+
+            # Conditional If-Modified-Since -> 304 Not Modified
+            sock.sendall(
+                f"GET /files/img.png HTTP/1.1\r\nHost: localhost\r\nIf-Modified-Since: {last_mod}\r\n\r\n".encode()
+            )
+            st_304, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_304, 304)
+
+        # Expect: 100-continue upload flow
+        with self._connect() as sock:
+            payload = b"streamed-after-100-continue"
+            sock.sendall(
+                f"POST /files/expect100.txt HTTP/1.1\r\nHost: localhost\r\n"
+                f"Expect: 100-continue\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+            )
+            st_100, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_100, 100)
+            sock.sendall(payload)
+            st_201, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_201, 201)
+            self.assertEqual((self.files_path / "expect100.txt").read_bytes(), payload)
+
+    def test_18_file_browser_delete_and_chunked_stream(self) -> None:
+        with self._connect() as sock:
+            # GET /api/files lists directory contents
+            sock.sendall(b"GET /api/files HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_list, _, _, body_list = recv_http_response(sock)
+            self.assertEqual(st_list, 200)
+            names = [item["name"] for item in json.loads(body_list.decode("utf-8"))]
+            self.assertIn("hello.txt", names)
+
+            # DELETE /files/hello.txt
+            sock.sendall(b"DELETE /files/hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_del, _, _, body_del = recv_http_response(sock)
+            self.assertEqual(st_del, 200)
+            self.assertEqual(json.loads(body_del.decode("utf-8"))["deleted"], "hello.txt")
+            self.assertFalse((self.files_path / "hello.txt").exists())
+
+            # Deleting again -> 404
+            sock.sendall(b"DELETE /files/hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_404, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_404, 404)
+
+            # GET /stream -> Transfer-Encoding: chunked response
+            sock.sendall(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_stream, _, hdrs_stream, body_stream = recv_http_response(sock)
+            self.assertEqual(st_stream, 200)
+            self.assertEqual(hdrs_stream.get("transfer-encoding"), "chunked")
+            self.assertIn(b"Transfer-Encoding chunked", body_stream)
+
 
 class TestThreadPoolEngine(CoreStagesMixin, unittest.TestCase):
     server_mode = "threadpool"
@@ -405,26 +514,38 @@ class TestHardeningAndTLS(unittest.TestCase):
         finally:
             srv.stop()
 
-    def test_https_tls_support(self) -> None:
+    def test_https_tls_threadpool_and_selector_engines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cert = tmp_path / "cert.pem"
             key = tmp_path / "key.pem"
             if not _generate_test_cert(cert, key):
                 self.skipTest("pycryptodome required for self-signed TLS test")
-            srv = HttpServer(host="127.0.0.1", port=0, tls_cert=cert, tls_key=key)
-            port = srv.start()
-            try:
-                client_ctx = ssl.create_default_context()
-                client_ctx.check_hostname = False
-                client_ctx.verify_mode = ssl.CERT_NONE
-                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
-                    with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls_sock:
-                        tls_sock.sendall(b"GET /echo/secure-tls HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                        st, _, _, body = recv_http_response(tls_sock)
-                        self.assertEqual((st, body), (200, b"secure-tls"))
-            finally:
-                srv.stop()
+            for mode in ("threadpool", "selector"):
+                with self.subTest(mode=mode):
+                    srv = HttpServer(host="127.0.0.1", port=0, mode=mode, tls_cert=cert, tls_key=key)
+                    port = srv.start()
+                    try:
+                        client_ctx = ssl.create_default_context()
+                        client_ctx.check_hostname = False
+                        client_ctx.verify_mode = ssl.CERT_NONE
+                        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
+                            with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls_sock:
+                                tls_sock.sendall(b"GET /echo/secure-tls HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                                st, _, _, body = recv_http_response(tls_sock)
+                                self.assertEqual((st, body), (200, b"secure-tls"))
+                    finally:
+                        srv.stop()
+
+    def test_rate_limiter_prunes_stale_ips_and_cli_parse_args(self) -> None:
+        limiter = RateLimiter(max_per_second=5)
+        limiter.allow("10.0.0.1")
+        limiter.allow("10.0.0.2")
+        pruned = limiter.prune_stale(cutoff=1e18)
+        self.assertEqual(pruned, 2)
+
+        args = parse_args(["--port", "9090", "--mode", "selector", "--rate-limit", "50", "--access-log"])
+        self.assertEqual((args.port, args.mode, args.rate_limit, args.access_log), (9090, "selector", 50, True))
 
 
 if __name__ == "__main__":

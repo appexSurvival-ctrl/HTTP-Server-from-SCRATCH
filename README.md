@@ -22,13 +22,13 @@ A pure-Python HTTP/1.1 server built from scratch using only the Python standard 
 
 ## Standout GUI & Production Scaling Upgrades
 
-- **Built-In Live Web Dashboard (`dashboard.py`)**: Open `http://127.0.0.1:4221` in any browser (or `/dashboard`) to inspect live `/api/stats` telemetry, test `/echo` + gzip byte savings, upload/download files with `Range: bytes=0-9`, and fire a 15-request concurrency burst.
+- **Built-In Live Web Dashboard (`dashboard.py`)**: Open `http://127.0.0.1:4221` in any browser (or `/dashboard`) to inspect live `/api/stats` telemetry (latency & wire bytes), browse/delete files via `/api/files` & `DELETE /files/<name>`, inspect raw wire headers, test `/stream` (`Transfer-Encoding: chunked`), and fire a 15-request concurrency burst.
 - **Dual Concurrency Engines (`--mode`)**:
   - `threadpool` (default): Bounded `ThreadPoolExecutor` (`--workers 64`).
-  - `selector`: Single-thread non-blocking `selectors.DefaultSelector` event loop.
-- **Static Web Site MIME Types**: `.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.jpg`, `.ico` served with proper `Content-Type` headers.
-- **HTTP/1.1 Performance & Caching**: `HEAD` method, `ETag` + `If-None-Match` (`304 Not Modified`), bounded `OrderedDict` LRU file cache with `mtime_ns` invalidation, and `Range` (`206 Partial Content` / `416`).
-- **Security & Hardening**: Header limit (`431`), body limit (`413`), sliding-window IP rate limiter (`--rate-limit`, returns `429`), path-traversal guard (`403`), and optional HTTPS/TLS (`--tls-cert`, `--tls-key`).
+  - `selector`: Single-thread non-blocking `selectors.DefaultSelector` event loop (with non-blocking TLS handshake support).
+- **Static Web Site MIME Types & Smart Compression**: `.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.jpg`, `.ico` served with proper `Content-Type` headers; skips redundant gzip on already-compressed image types and honors `q=0` in `Accept-Encoding`.
+- **HTTP/1.1 RFC & Caching**: `Host` header enforcement (`400`), `Date` + `Last-Modified` + `If-Modified-Since` / `ETag` (`304 Not Modified`), `Expect: 100-continue`, `HEAD`, bounded `OrderedDict` LRU file cache with pre-compressed gzip variant, and `Range` (`206 Partial Content` / `416`, with direct `seek`/`read` for large files).
+- **Security & Hardening**: Header limit (`431`), body limit (`413`), stale-IP pruning sliding-window rate limiter (`--rate-limit`, returns `429`), path-traversal guard (`403`), `--access-log`, and optional HTTPS/TLS (`--tls-cert`, `--tls-key`).
 
 ## Quick Start
 
@@ -36,7 +36,7 @@ A pure-Python HTTP/1.1 server built from scratch using only the Python standard 
 # 1. Start the server and open the live GUI at http://127.0.0.1:4221
 python server.py --port 4221 --mode selector
 
-# 2. Run all 26 automated tests (both engines, compression, range, rate limit, TLS)
+# 2. Run all 31 automated tests (both engines, RFC fixes, compression, range, rate limit, TLS)
 python -m unittest test_server.py -v
 
 # 3. Run the live demo & ThreadPool vs Selectors benchmark
