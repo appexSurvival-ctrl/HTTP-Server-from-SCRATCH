@@ -162,8 +162,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="tags">
         <span class="tag">Engine: <strong id="engine-mode">loading...</strong></span>
         <span class="tag">PID: <strong id="server-pid">-</strong></span>
-        <span class="tag">Keep-Alive: <strong>enabled</strong></span>
-        <button class="sec" id="poll-btn" onclick="togglePolling()">Pause Poll</button>
+        <span class="tag">Feed: <strong id="ws-state">connecting...</strong></span>
+        <button class="sec" id="poll-btn" onclick="togglePolling()">Pause Live</button>
         <button class="sec" onclick="refreshAll()">Refresh</button>
       </div>
     </header>
@@ -312,51 +312,57 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       refreshAll();
     }
 
+    function renderFiles(files) {
+      const box = document.getElementById("file-list");
+      if (!files.length) {
+        box.innerHTML = '<span class="meta">Directory is empty. Upload a file above.</span>';
+        return;
+      }
+      box.innerHTML = files.map(f => {
+        const safe = encodeURIComponent(f.name);
+        return `<div class="item">
+          <span><strong>${f.name}</strong> <span class="meta">(${f.size} B, ${f.mime_type})</span></span>
+          <span>
+            <button class="sec" style="padding:3px 8px;font-size:11.5px;" onclick="downloadFile(false, decodeURIComponent('${safe}'))">Open</button>
+            <button class="del" onclick="deleteFile(decodeURIComponent('${safe}'))">Delete</button>
+          </span>
+        </div>`;
+      }).join("");
+    }
+
+    function renderStats(data) {
+      document.getElementById("engine-mode").textContent = data.mode + (data.tls ? " + tls" : "");
+      document.getElementById("server-pid").textContent = data.pid || "-";
+      if (data.directory) document.getElementById("server-dir").textContent = data.directory;
+      document.getElementById("st-reqs").textContent = data.total_requests;
+      document.getElementById("st-active").textContent = data.active_connections;
+      document.getElementById("st-conns").textContent = data.total_connections;
+      document.getElementById("st-saved").textContent = data.gzip_bytes_saved + " B";
+      document.getElementById("st-gzip").textContent = data.gzip_responses;
+      document.getElementById("st-cache").textContent = data.cache_hits;
+      document.getElementById("st-ka").textContent = data.keepalive_reuses;
+
+      const feed = document.getElementById("log-feed");
+      feed.innerHTML = (data.recent_requests || []).slice().reverse().map(item => {
+        const cls = item.status < 300 ? "c2" : (item.status < 400 ? "c3" : "c4");
+        return `<div class="item">
+          <span>${item.method} ${item.path} <span class="meta">(${item.bytes}B, ${item.latency_ms}ms)</span></span>
+          <span class="${cls}">${item.status}</span>
+        </div>`;
+      }).join("") || "No requests yet.";
+    }
+
     async function refreshFiles() {
       try {
         const res = await fetch("/api/files?poll=1");
-        const files = await res.json();
-        const box = document.getElementById("file-list");
-        if (!files.length) {
-          box.innerHTML = '<span class="meta">Directory is empty. Upload a file above.</span>';
-          return;
-        }
-        box.innerHTML = files.map(f => {
-          const safe = encodeURIComponent(f.name);
-          return `<div class="item">
-            <span><strong>${f.name}</strong> <span class="meta">(${f.size} B, ${f.mime_type})</span></span>
-            <span>
-              <button class="sec" style="padding:3px 8px;font-size:11.5px;" onclick="downloadFile(false, decodeURIComponent('${safe}'))">Open</button>
-              <button class="del" onclick="deleteFile(decodeURIComponent('${safe}'))">Delete</button>
-            </span>
-          </div>`;
-        }).join("");
+        renderFiles(await res.json());
       } catch (e) {}
     }
 
     async function refreshStats() {
       try {
         const res = await fetch("/api/stats?poll=1");
-        const data = await res.json();
-        document.getElementById("engine-mode").textContent = data.mode + (data.tls ? " + tls" : "");
-        document.getElementById("server-pid").textContent = data.pid || "-";
-        if (data.directory) document.getElementById("server-dir").textContent = data.directory;
-        document.getElementById("st-reqs").textContent = data.total_requests;
-        document.getElementById("st-active").textContent = data.active_connections;
-        document.getElementById("st-conns").textContent = data.total_connections;
-        document.getElementById("st-saved").textContent = data.gzip_bytes_saved + " B";
-        document.getElementById("st-gzip").textContent = data.gzip_responses;
-        document.getElementById("st-cache").textContent = data.cache_hits;
-        document.getElementById("st-ka").textContent = data.keepalive_reuses;
-
-        const feed = document.getElementById("log-feed");
-        feed.innerHTML = (data.recent_requests || []).slice().reverse().map(item => {
-          const cls = item.status < 300 ? "c2" : (item.status < 400 ? "c3" : "c4");
-          return `<div class="item">
-            <span>${item.method} ${item.path} <span class="meta">(${item.bytes}B, ${item.latency_ms}ms)</span></span>
-            <span class="${cls}">${item.status}</span>
-          </div>`;
-        }).join("") || "No requests yet.";
+        renderStats(await res.json());
       } catch (e) {}
     }
 
@@ -365,21 +371,59 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       refreshFiles();
     }
 
+    let ws = null;
     let pollTimer = null;
+    let livePaused = false;
+
+    function startFallbackPoll() {
+      if (!pollTimer && !livePaused) {
+        pollTimer = setInterval(refreshAll, 1500);
+      }
+    }
+
+    function connectWebSocket() {
+      if (livePaused) return;
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      try {
+        ws = new WebSocket(proto + location.host + "/ws");
+        ws.onopen = () => {
+          document.getElementById("ws-state").textContent = "WebSocket (101)";
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        };
+        ws.onmessage = (ev) => {
+          if (livePaused) return;
+          const msg = JSON.parse(ev.data);
+          if (msg.stats) renderStats(msg.stats);
+          if (msg.files) renderFiles(msg.files);
+        };
+        ws.onclose = () => {
+          document.getElementById("ws-state").textContent = livePaused ? "paused" : "polling";
+          ws = null;
+          startFallbackPoll();
+        };
+      } catch (e) {
+        document.getElementById("ws-state").textContent = "polling";
+        startFallbackPoll();
+      }
+    }
+
     function togglePolling() {
       const btn = document.getElementById("poll-btn");
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-        btn.textContent = "Resume Poll";
+      livePaused = !livePaused;
+      if (livePaused) {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (ws) { ws.close(); ws = null; }
+        document.getElementById("ws-state").textContent = "paused";
+        btn.textContent = "Resume Live";
       } else {
-        pollTimer = setInterval(refreshAll, 1500);
-        btn.textContent = "Pause Poll";
+        btn.textContent = "Pause Live";
+        refreshAll();
+        connectWebSocket();
       }
     }
 
     refreshAll();
-    pollTimer = setInterval(refreshAll, 1500);
+    connectWebSocket();
   </script>
 </body>
 </html>

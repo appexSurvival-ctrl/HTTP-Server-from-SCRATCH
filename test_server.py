@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import json
+import os
 import socket
 import ssl
 import tempfile
@@ -12,7 +15,17 @@ import unittest
 from pathlib import Path
 from typing import Dict, Tuple
 
-from server import HttpServer, MAX_BODY_BYTES, MAX_HEADER_BYTES, RateLimiter, parse_args
+from server import (
+    CACHE_MAX_FILE_BYTES,
+    HttpServer,
+    MAX_BODY_BYTES,
+    MAX_HEADER_BYTES,
+    MultiProcessHttpServer,
+    RateLimiter,
+    WS_GUID,
+    parse_args,
+    try_decode_ws_frame,
+)
 
 
 def recv_http_response(
@@ -428,6 +441,62 @@ class CoreStagesMixin:
             self.assertEqual(hdrs_stream.get("transfer-encoding"), "chunked")
             self.assertIn(b"Transfer-Encoding chunked", body_stream)
 
+    def test_19_large_file_streaming(self) -> None:
+        big_data = (b"0123456789ABCDEF" * ((CACHE_MAX_FILE_BYTES // 16) + 2048))
+        (self.files_path / "large.bin").write_bytes(big_data)
+        with self._connect() as sock:
+            sock.sendall(b"GET /files/large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st, _, hdrs, body = recv_http_response(sock)
+            self.assertEqual(st, 200)
+            self.assertEqual(int(hdrs["content-length"]), len(big_data))
+            self.assertEqual(hashlib.sha256(body).hexdigest(), hashlib.sha256(big_data).hexdigest())
+
+    def test_20_websocket_101_live_push_and_ping_pong(self) -> None:
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+
+        with self._connect() as sock:
+            sock.sendall(
+                f"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+            )
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                buf.extend(sock.recv(4096))
+            head_end = buf.index(b"\r\n\r\n")
+            head = bytes(buf[:head_end]).decode("ascii")
+            ws_buf = bytearray(buf[head_end + 4 :])
+            self.assertIn("HTTP/1.1 101 Switching Protocols", head)
+            self.assertIn(f"Sec-WebSocket-Accept: {expected_accept}", head)
+
+            while True:
+                frame = try_decode_ws_frame(ws_buf)
+                if frame is not None:
+                    break
+                ws_buf.extend(sock.recv(4096))
+            opcode, payload = frame
+            self.assertEqual(opcode, 0x1)
+            msg = json.loads(payload.decode("utf-8"))
+            self.assertEqual(msg["stats"]["mode"], self.server_mode)
+
+            # Send masked ping frame (opcode 0x9) -> expect pong (0xA)
+            mask = b"\x12\x34\x56\x78"
+            ping_body = b"hi"
+            masked_body = bytes(b ^ mask[i % 4] for i, b in enumerate(ping_body))
+            sock.sendall(bytes([0x89, 0x80 | len(ping_body)]) + mask + masked_body)
+            while True:
+                pong = try_decode_ws_frame(ws_buf)
+                if pong is not None:
+                    break
+                ws_buf.extend(sock.recv(4096))
+            self.assertEqual(pong, (0xA, ping_body))
+
+            # Send masked close frame (0x8)
+            sock.sendall(bytes([0x88, 0x80]) + mask)
+
 
 class TestThreadPoolEngine(CoreStagesMixin, unittest.TestCase):
     server_mode = "threadpool"
@@ -543,8 +612,26 @@ class TestHardeningAndTLS(unittest.TestCase):
         pruned = limiter.prune_stale(cutoff=1e18)
         self.assertEqual(pruned, 2)
 
-        args = parse_args(["--port", "9090", "--mode", "selector", "--rate-limit", "50", "--access-log"])
-        self.assertEqual((args.port, args.mode, args.rate_limit, args.access_log), (9090, "selector", 50, True))
+        args = parse_args(["--port", "9090", "--mode", "selector", "--processes", "2", "--rate-limit", "50", "--access-log"])
+        self.assertEqual((args.port, args.mode, args.processes, args.rate_limit, args.access_log), (9090, "selector", 2, 50, True))
+
+    def test_multiprocess_worker_server(self) -> None:
+        srv = MultiProcessHttpServer(host="127.0.0.1", port=0, mode="selector", processes=2)
+        port = srv.start()
+        try:
+            pids = set()
+            for i in range(8):
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                    sock.sendall(f"GET /echo/mp-{i} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii"))
+                    st, _, _, body = recv_http_response(sock)
+                    self.assertEqual((st, body.decode("ascii")), (200, f"mp-{i}"))
+                    sock.sendall(b"GET /api/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    st2, _, _, stats_raw = recv_http_response(sock)
+                    self.assertEqual(st2, 200)
+                    pids.add(json.loads(stats_raw.decode("utf-8"))["pid"])
+            self.assertGreaterEqual(len(pids), 1)
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

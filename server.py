@@ -8,9 +8,11 @@ encoding, rate limiting, optional TLS, and an inspector UI.
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import json
+import multiprocessing as mp
 import os
 import selectors
 import socket
@@ -23,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
 from dashboard import DASHBOARD_HTML
@@ -32,15 +34,18 @@ from dashboard import DASHBOARD_HTML
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 4221
 BUFFER_SIZE = 4096
+STREAM_CHUNK_SIZE = 65536
 SOCKET_TIMEOUT_SECONDS = 30.0
 MAX_HEADER_BYTES = 16 * 1024
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_KEEPALIVE_REQUESTS = 100
 CACHE_MAX_ENTRIES = 64
 CACHE_MAX_FILE_BYTES = 1024 * 1024
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 STATUS_REASONS = {
     100: "Continue",
+    101: "Switching Protocols",
     200: "OK",
     201: "Created",
     206: "Partial Content",
@@ -100,10 +105,12 @@ class HttpResponseData:
     compressible: bool = True
     precompressed_gzip: Optional[bytes] = None
     chunked_parts: Optional[List[bytes]] = None
+    stream_file_path: Optional[Path] = None
+    stream_file_size: int = 0
 
 
 class ServerMetrics:
-    """Thread-safe telemetry collector exposed via GET /api/stats."""
+    """Thread-safe telemetry collector exposed via GET /api/stats and WebSocket /ws."""
 
     def __init__(self, mode: str, tls_enabled: bool, access_log: bool = False, directory: Optional[Path] = None) -> None:
         self._lock = threading.Lock()
@@ -119,16 +126,19 @@ class ServerMetrics:
         self.gzip_responses = 0
         self.gzip_bytes_saved = 0
         self.cache_hits = 0
+        self.version = 0
         self.recent_requests: Deque[Dict[str, Any]] = deque(maxlen=25)
 
     def on_connect(self) -> None:
         with self._lock:
             self.total_connections += 1
             self.active_connections += 1
+            self.version += 1
 
     def on_disconnect(self) -> None:
         with self._lock:
             self.active_connections = max(0, self.active_connections - 1)
+            self.version += 1
 
     def on_request(
         self,
@@ -158,12 +168,14 @@ class ServerMetrics:
                     "latency_ms": round(latency_ms, 2),
                 }
             )
+            self.version += 1
         if self.access_log:
             print(f"{client_ip} {method} {path} -> {status} ({bytes_sent}B, {latency_ms:.2f}ms)")
 
     def on_cache_hit(self) -> None:
         with self._lock:
             self.cache_hits += 1
+            self.version += 1
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -447,6 +459,106 @@ def encode_chunked_body(parts: List[bytes]) -> bytes:
     return bytes(out)
 
 
+def encode_ws_frame(opcode: int, payload: bytes = b"") -> bytes:
+    """Encode a single unmasked server-to-client RFC 6455 WebSocket frame."""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    if length < 126:
+        header.append(length)
+    elif length < 65536:
+        header.append(126)
+        header.extend(length.to_bytes(2, "big"))
+    else:
+        header.append(127)
+        header.extend(length.to_bytes(8, "big"))
+    return bytes(header) + payload
+
+
+def try_decode_ws_frame(buf: bytearray) -> Optional[Tuple[int, bytes]]:
+    """Decode one RFC 6455 WebSocket frame from buf, or return None if incomplete."""
+    if len(buf) < 2:
+        return None
+    b0, b1 = buf[0], buf[1]
+    opcode = b0 & 0x0F
+    masked = (b1 & 0x80) != 0
+    length = b1 & 0x7F
+    pos = 2
+    if length == 126:
+        if len(buf) < pos + 2:
+            return None
+        length = int.from_bytes(buf[pos : pos + 2], "big")
+        pos += 2
+    elif length == 127:
+        if len(buf) < pos + 8:
+            return None
+        length = int.from_bytes(buf[pos : pos + 8], "big")
+        pos += 8
+
+    mask_key = b""
+    if masked:
+        if len(buf) < pos + 4:
+            return None
+        mask_key = bytes(buf[pos : pos + 4])
+        pos += 4
+
+    if len(buf) < pos + length:
+        return None
+    raw_payload = bytes(buf[pos : pos + length])
+    del buf[: pos + length]
+
+    if masked:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(raw_payload))
+    else:
+        payload = raw_payload
+    return opcode, payload
+
+
+def is_websocket_upgrade(request: HttpRequest) -> bool:
+    """Return True if the request is a valid WebSocket upgrade on /ws."""
+    path = request.target.split("?", 1)[0]
+    if request.method != "GET" or path != "/ws":
+        return False
+    conn_tokens = [t.strip().lower() for t in request.headers.get("connection", "").split(",")]
+    upgrade = request.headers.get("upgrade", "").strip().lower()
+    return "upgrade" in conn_tokens and upgrade == "websocket" and "sec-websocket-key" in request.headers
+
+
+def build_ws_handshake(sec_key: str) -> bytes:
+    """Build the HTTP/1.1 101 Switching Protocols response for RFC 6455."""
+    digest = hashlib.sha1((sec_key.strip() + WS_GUID).encode("ascii")).digest()
+    accept = base64.b64encode(digest).decode("ascii")
+    return (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n"
+        "\r\n"
+    ).encode("ascii")
+
+
+def list_files_metadata(files_dir: Optional[Path]) -> List[Dict[str, Any]]:
+    """Return sorted metadata for regular files inside files_dir."""
+    items: List[Dict[str, Any]] = []
+    if files_dir is not None and files_dir.is_dir():
+        for entry in sorted(files_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_file():
+                st = entry.stat()
+                items.append(
+                    {
+                        "name": entry.name,
+                        "size": st.st_size,
+                        "mime_type": detect_mime_type(entry),
+                        "modified": formatdate(st.st_mtime, usegmt=True),
+                    }
+                )
+    return items
+
+
+def build_ws_payload(metrics: ServerMetrics, files_dir: Optional[Path]) -> bytes:
+    """Serialize live stats and file list for WebSocket push."""
+    return json.dumps({"stats": metrics.snapshot(), "files": list_files_metadata(files_dir)}).encode("utf-8")
+
+
 def build_response(
     resp: HttpResponseData,
     accept_encoding: Optional[str] = None,
@@ -457,7 +569,12 @@ def build_response(
     headers: List[Tuple[str, str]] = [("Date", formatdate(usegmt=True)), *resp.extra_headers]
     gzip_saved = 0
 
-    if resp.chunked_parts is not None and not resp.is_head:
+    if resp.stream_file_path is not None:
+        if resp.content_type is not None:
+            headers.append(("Content-Type", resp.content_type))
+        headers.append(("Content-Length", str(resp.stream_file_size)))
+        wire_body = b""
+    elif resp.chunked_parts is not None and not resp.is_head:
         headers.append(("Transfer-Encoding", "chunked"))
         if resp.content_type is not None:
             headers.append(("Content-Type", resp.content_type))
@@ -580,19 +697,7 @@ def route_request(
     if path == "/api/files":
         if effective_method != "GET":
             return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD")])
-        items = []
-        if files_dir is not None and files_dir.is_dir():
-            for entry in sorted(files_dir.iterdir(), key=lambda p: p.name.lower()):
-                if entry.is_file():
-                    st = entry.stat()
-                    items.append(
-                        {
-                            "name": entry.name,
-                            "size": st.st_size,
-                            "mime_type": detect_mime_type(entry),
-                            "modified": formatdate(st.st_mtime, usegmt=True),
-                        }
-                    )
+        items = list_files_metadata(files_dir)
         return HttpResponseData(200, json.dumps(items).encode("utf-8"), "application/json; charset=utf-8", is_head=is_head)
 
     if path == "/stream":
@@ -634,7 +739,7 @@ def route_request(
             want_gzip = compressible and (select_encoding(request.headers.get("accept-encoding")) == "gzip")
             stat = file_path.stat()
 
-            # Fast path for partial Range requests on uncached huge files
+            # Fast path for partial Range requests or large file streaming without loading into RAM
             if "range" in request.headers and stat.st_size > CACHE_MAX_FILE_BYTES:
                 byte_range = parse_byte_range(request.headers["range"], stat.st_size)
                 if byte_range is None:
@@ -650,6 +755,20 @@ def route_request(
                     extra_headers=[("Accept-Ranges", "bytes"), ("Content-Range", f"bytes {start}-{end}/{stat.st_size}")],
                     is_head=is_head,
                     compressible=compressible,
+                )
+
+            if stat.st_size > CACHE_MAX_FILE_BYTES:
+                last_mod = formatdate(int(stat.st_mtime_ns // 1_000_000_000), usegmt=True)
+                if _matches_if_modified_since(request.headers.get("if-modified-since"), stat.st_mtime_ns):
+                    return HttpResponseData(304, extra_headers=[("Last-Modified", last_mod)], is_head=is_head)
+                return HttpResponseData(
+                    200,
+                    content_type=mime_type,
+                    extra_headers=[("Last-Modified", last_mod), ("Accept-Ranges", "bytes")],
+                    is_head=is_head,
+                    compressible=False,
+                    stream_file_path=file_path,
+                    stream_file_size=stat.st_size,
                 )
 
             data, etag, last_mod, pre_gz, hit = cache.get_or_load(
@@ -736,7 +855,7 @@ def process_request(
     cache: FileCache,
     metrics: ServerMetrics,
     rate_limiter: RateLimiter,
-) -> Tuple[bytes, bool]:
+) -> Tuple[bytes, bool, Optional[Path]]:
     """Process one parsed HttpRequest through rate limiter, router, and serializer."""
     t0 = time.perf_counter()
     path = request.target.split("?", 1)[0]
@@ -750,7 +869,7 @@ def process_request(
         raw_resp, _ = build_response(resp_data, close_connection=True)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         metrics.on_request(request.method, path, 429, client_ip, requests_on_socket > 0, len(raw_resp), latency_ms)
-        return raw_resp, True
+        return raw_resp, True, None
 
     close_conn = should_close_connection(request, requests_on_socket + 1)
     resp_data = route_request(request, files_dir, cache, metrics)
@@ -759,6 +878,8 @@ def process_request(
         accept_encoding=request.headers.get("accept-encoding"),
         close_connection=close_conn,
     )
+    stream_path = resp_data.stream_file_path if not resp_data.is_head else None
+    total_wire = len(raw_resp) + (resp_data.stream_file_size if stream_path is not None else 0)
     latency_ms = (time.perf_counter() - t0) * 1000.0
     if request.target not in ("/api/stats?poll=1", "/api/files?poll=1"):
         metrics.on_request(
@@ -767,11 +888,11 @@ def process_request(
             resp_data.status_code,
             client_ip,
             reused_socket=(requests_on_socket > 0),
-            bytes_sent=len(raw_resp),
+            bytes_sent=total_wire,
             latency_ms=latency_ms,
             gzip_saved=gzip_saved,
         )
-    return raw_resp, close_conn
+    return raw_resp, close_conn, stream_path
 
 
 class _SelectorClientState:
@@ -786,6 +907,9 @@ class _SelectorClientState:
         self.requests_handled = 0
         self.sent_100_continue = False
         self.close_after_write = False
+        self.is_websocket = False
+        self.ws_last_version = -1
+        self.stream_file: Optional[BinaryIO] = None
         self.last_active = time.monotonic()
 
 
@@ -803,6 +927,7 @@ class HttpServer:
         tls_cert: Optional[str | Path] = None,
         tls_key: Optional[str | Path] = None,
         access_log: bool = False,
+        _existing_socket: Optional[socket.socket] = None,
     ) -> None:
         if mode not in ("threadpool", "selector"):
             raise ValueError("mode must be 'threadpool' or 'selector'")
@@ -826,6 +951,7 @@ class HttpServer:
             access_log=access_log,
             directory=self.files_dir,
         )
+        self._existing_socket = _existing_socket
         self._server_socket: Optional[socket.socket] = None
         self._running = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
@@ -833,10 +959,13 @@ class HttpServer:
 
     def start(self) -> int:
         """Bind, listen, and launch the chosen concurrency engine."""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.host, self.port))
-        srv.listen(512)
+        if self._existing_socket is not None:
+            srv = self._existing_socket
+        else:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.host, self.port))
+            srv.listen(512)
         self._server_socket = srv
         self.port = srv.getsockname()[1]
         self._running.set()
@@ -869,6 +998,49 @@ class HttpServer:
                 conn.close()
                 break
 
+    def _send_stream_file_blocking(self, conn: socket.socket, file_path: Path) -> None:
+        with file_path.open("rb") as f:
+            if not isinstance(conn, ssl.SSLSocket) and hasattr(conn, "sendfile"):
+                conn.sendfile(f)
+                return
+            while True:
+                chunk = f.read(STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                conn.sendall(chunk)
+
+    def _handle_websocket_blocking(self, conn: socket.socket, buf: bytearray) -> None:
+        conn.settimeout(0.25)
+        last_ver = self.metrics.version
+        conn.sendall(encode_ws_frame(0x1, build_ws_payload(self.metrics, self.files_dir)))
+
+        while self._running.is_set():
+            try:
+                chunk = conn.recv(BUFFER_SIZE)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except (TimeoutError, socket.timeout):
+                pass
+            except (ConnectionResetError, ssl.SSLError, OSError):
+                break
+
+            while True:
+                frame = try_decode_ws_frame(buf)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x8:
+                    conn.sendall(encode_ws_frame(0x8, b""))
+                    return
+                if opcode == 0x9:
+                    conn.sendall(encode_ws_frame(0xA, payload))
+
+            cur_ver = self.metrics.version
+            if cur_ver != last_ver:
+                last_ver = cur_ver
+                conn.sendall(encode_ws_frame(0x1, build_ws_payload(self.metrics, self.files_dir)))
+
     def _handle_blocking_client(self, raw_conn: socket.socket, client_ip: str) -> None:
         self.metrics.on_connect()
         conn: socket.socket = raw_conn
@@ -896,10 +1068,18 @@ class HttpServer:
                 if request is None:
                     break
 
-                raw_resp, close_conn = process_request(
+                if is_websocket_upgrade(request):
+                    conn.sendall(build_ws_handshake(request.headers["sec-websocket-key"]))
+                    self.metrics.on_request("GET", "/ws", 101, client_ip, requests_handled > 0, 0, 0.0)
+                    self._handle_websocket_blocking(conn, buf)
+                    break
+
+                raw_resp, close_conn, stream_path = process_request(
                     request, client_ip, requests_handled, self.files_dir, self.cache, self.metrics, self.rate_limiter
                 )
                 conn.sendall(raw_resp)
+                if stream_path is not None:
+                    self._send_stream_file_blocking(conn, stream_path)
                 requests_handled += 1
                 if close_conn:
                     break
@@ -923,7 +1103,7 @@ class HttpServer:
         try:
             while self._running.is_set():
                 try:
-                    events = sel.select(timeout=0.5)
+                    events = sel.select(timeout=0.25)
                 except OSError:
                     break
                 now = time.monotonic()
@@ -941,9 +1121,15 @@ class HttpServer:
                         if state.conn in states and (mask & selectors.EVENT_WRITE):
                             self._selector_write(sel, states, state)
 
+                cur_ver = self.metrics.version
                 for sock in list(states.keys()):
                     st = states[sock]
-                    if now - st.last_active > SOCKET_TIMEOUT_SECONDS:
+                    if st.is_websocket:
+                        if st.ws_last_version != cur_ver and not st.close_after_write:
+                            st.ws_last_version = cur_ver
+                            st.out_buf.extend(encode_ws_frame(0x1, build_ws_payload(self.metrics, self.files_dir)))
+                            sel.modify(st.conn, selectors.EVENT_READ | selectors.EVENT_WRITE, data=st)
+                    elif now - st.last_active > SOCKET_TIMEOUT_SECONDS:
                         self._selector_close(sel, states, st)
         finally:
             for st in list(states.values()):
@@ -995,6 +1181,19 @@ class HttpServer:
         except (ssl.SSLError, OSError):
             self._selector_close(sel, states, state)
 
+    def _selector_read_ws(self, state: _SelectorClientState) -> None:
+        while True:
+            frame = try_decode_ws_frame(state.in_buf)
+            if frame is None:
+                break
+            opcode, payload = frame
+            if opcode == 0x8:
+                state.out_buf.extend(encode_ws_frame(0x8, b""))
+                state.close_after_write = True
+                break
+            if opcode == 0x9:
+                state.out_buf.extend(encode_ws_frame(0xA, payload))
+
     def _selector_read(
         self,
         sel: selectors.DefaultSelector,
@@ -1024,38 +1223,52 @@ class HttpServer:
                 state.sent_100_continue = True
                 state.out_buf.extend(b"HTTP/1.1 100 Continue\r\n\r\n")
 
-        while True:
-            try:
-                req = try_parse_request_from_buffer(state.in_buf, on_100_continue=queue_100)
-            except HttpProtocolError as exc:
-                err_bytes, _ = build_response(
-                    HttpResponseData(exc.status_code, exc.message.encode("utf-8"), "text/plain"),
-                    close_connection=True,
+        if state.is_websocket:
+            self._selector_read_ws(state)
+        else:
+            while True:
+                try:
+                    req = try_parse_request_from_buffer(state.in_buf, on_100_continue=queue_100)
+                except HttpProtocolError as exc:
+                    err_bytes, _ = build_response(
+                        HttpResponseData(exc.status_code, exc.message.encode("utf-8"), "text/plain"),
+                        close_connection=True,
+                    )
+                    state.out_buf.extend(err_bytes)
+                    state.close_after_write = True
+                    break
+
+                if req is None:
+                    break
+
+                if is_websocket_upgrade(req):
+                    state.out_buf.extend(build_ws_handshake(req.headers["sec-websocket-key"]))
+                    self.metrics.on_request("GET", "/ws", 101, state.client_ip, state.requests_handled > 0, 0, 0.0)
+                    state.is_websocket = True
+                    state.ws_last_version = self.metrics.version
+                    state.out_buf.extend(encode_ws_frame(0x1, build_ws_payload(self.metrics, self.files_dir)))
+                    self._selector_read_ws(state)
+                    break
+
+                state.sent_100_continue = False
+                raw_resp, close_conn, stream_path = process_request(
+                    req,
+                    state.client_ip,
+                    state.requests_handled,
+                    self.files_dir,
+                    self.cache,
+                    self.metrics,
+                    self.rate_limiter,
                 )
-                state.out_buf.extend(err_bytes)
-                state.close_after_write = True
-                break
+                state.out_buf.extend(raw_resp)
+                if stream_path is not None:
+                    state.stream_file = stream_path.open("rb")
+                state.requests_handled += 1
+                if close_conn:
+                    state.close_after_write = True
+                    break
 
-            if req is None:
-                break
-
-            state.sent_100_continue = False
-            raw_resp, close_conn = process_request(
-                req,
-                state.client_ip,
-                state.requests_handled,
-                self.files_dir,
-                self.cache,
-                self.metrics,
-                self.rate_limiter,
-            )
-            state.out_buf.extend(raw_resp)
-            state.requests_handled += 1
-            if close_conn:
-                state.close_after_write = True
-                break
-
-        if state.out_buf and state.conn in states:
+        if (state.out_buf or state.stream_file is not None) and state.conn in states:
             sel.modify(state.conn, selectors.EVENT_READ | selectors.EVENT_WRITE, data=state)
 
     def _selector_write(
@@ -1064,7 +1277,18 @@ class HttpServer:
         states: Dict[socket.socket, _SelectorClientState],
         state: _SelectorClientState,
     ) -> None:
-        while state.out_buf:
+        while True:
+            if state.stream_file is not None and len(state.out_buf) < STREAM_CHUNK_SIZE:
+                file_chunk = state.stream_file.read(STREAM_CHUNK_SIZE)
+                if file_chunk:
+                    state.out_buf.extend(file_chunk)
+                else:
+                    state.stream_file.close()
+                    state.stream_file = None
+
+            if not state.out_buf:
+                break
+
             try:
                 sent = state.conn.send(state.out_buf)
             except (ssl.SSLWantWriteError, BlockingIOError):
@@ -1080,7 +1304,7 @@ class HttpServer:
             del state.out_buf[:sent]
             state.last_active = time.monotonic()
 
-        if not state.out_buf:
+        if not state.out_buf and state.stream_file is None:
             if state.close_after_write:
                 self._selector_close(sel, states, state)
             elif state.conn in states:
@@ -1092,6 +1316,12 @@ class HttpServer:
         states: Dict[socket.socket, _SelectorClientState],
         state: _SelectorClientState,
     ) -> None:
+        if state.stream_file is not None:
+            try:
+                state.stream_file.close()
+            except OSError:
+                pass
+            state.stream_file = None
         if state.conn in states:
             del states[state.conn]
             self.metrics.on_disconnect()
@@ -1138,6 +1368,125 @@ class HttpServer:
             self._executor = None
 
 
+def _run_worker_process(
+    shared_sock: socket.socket,
+    directory: Optional[str],
+    mode: str,
+    max_workers: int,
+    rate_limit: int,
+    tls_cert: Optional[str],
+    tls_key: Optional[str],
+    access_log: bool,
+    stop_event: Any,
+) -> None:
+    srv = HttpServer(
+        directory=directory,
+        mode=mode,
+        max_workers=max_workers,
+        rate_limit=rate_limit,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+        access_log=access_log,
+        _existing_socket=shared_sock,
+    )
+    srv.start()
+    try:
+        while not stop_event.is_set():
+            stop_event.wait(0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.stop()
+
+
+class MultiProcessHttpServer:
+    """Multi-core HTTP/1.1 server sharing one bound listening socket across N worker processes."""
+
+    def __init__(
+        self,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        directory: Optional[str | Path] = None,
+        mode: str = "selector",
+        processes: int = 2,
+        max_workers: int = 64,
+        rate_limit: int = 0,
+        tls_cert: Optional[str | Path] = None,
+        tls_key: Optional[str | Path] = None,
+        access_log: bool = False,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.directory = str(directory) if directory else None
+        self.mode = mode
+        self.processes = max(1, processes)
+        self.max_workers = max_workers
+        self.rate_limit = rate_limit
+        self.tls_cert = str(tls_cert) if tls_cert else None
+        self.tls_key = str(tls_key) if tls_key else None
+        self.access_log = access_log
+        self._ctx = mp.get_context("spawn")
+        self._stop_event = self._ctx.Event()
+        self._server_socket: Optional[socket.socket] = None
+        self._workers: List[mp.Process] = []
+
+    def start(self) -> int:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.host, self.port))
+        srv.listen(512)
+        self._server_socket = srv
+        self.port = srv.getsockname()[1]
+
+        for _ in range(self.processes):
+            proc = self._ctx.Process(
+                target=_run_worker_process,
+                args=(
+                    srv,
+                    self.directory,
+                    self.mode,
+                    self.max_workers,
+                    self.rate_limit,
+                    self.tls_cert,
+                    self.tls_key,
+                    self.access_log,
+                    self._stop_event,
+                ),
+                daemon=True,
+            )
+            proc.start()
+            self._workers.append(proc)
+        return self.port
+
+    def serve_forever(self) -> None:
+        bound_port = self.start()
+        scheme = "https" if (self.tls_cert and self.tls_key) else "http"
+        print(f"HTTP/1.1 multi-process server ({self.processes} x {self.mode}) listening on {scheme}://{self.host}:{bound_port}")
+        print(f"Inspector UI: {scheme}://127.0.0.1:{bound_port}/dashboard")
+        try:
+            while not self._stop_event.is_set():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("\nShutting down worker processes...")
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._server_socket is not None:
+            try:
+                self._server_socket.close()
+            except OSError:
+                pass
+            self._server_socket = None
+        for proc in self._workers:
+            proc.join(timeout=2.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=1.0)
+        self._workers.clear()
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="HTTP/1.1 server over raw sockets")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host (default: 0.0.0.0)")
@@ -1149,6 +1498,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="threadpool",
         help="Concurrency engine: threadpool or single-thread selectors event loop",
     )
+    parser.add_argument("--processes", type=int, default=1, help="Number of OS worker processes (default: 1)")
     parser.add_argument("--workers", type=int, default=64, help="ThreadPoolExecutor worker count")
     parser.add_argument("--rate-limit", type=int, default=0, help="Max req/sec per IP (0 = unlimited)")
     parser.add_argument("--tls-cert", default=None, help="Optional TLS certificate PEM path for HTTPS")
@@ -1161,17 +1511,31 @@ def main() -> None:
     args = parse_args()
     files_dir = Path(args.directory) if args.directory else Path(tempfile.gettempdir()) / "http_server_files"
     files_dir.mkdir(parents=True, exist_ok=True)
-    server = HttpServer(
-        host=args.host,
-        port=args.port,
-        directory=files_dir,
-        mode=args.mode,
-        max_workers=args.workers,
-        rate_limit=args.rate_limit,
-        tls_cert=args.tls_cert,
-        tls_key=args.tls_key,
-        access_log=args.access_log,
-    )
+    if args.processes > 1:
+        server: Any = MultiProcessHttpServer(
+            host=args.host,
+            port=args.port,
+            directory=files_dir,
+            mode=args.mode,
+            processes=args.processes,
+            max_workers=args.workers,
+            rate_limit=args.rate_limit,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            access_log=args.access_log,
+        )
+    else:
+        server = HttpServer(
+            host=args.host,
+            port=args.port,
+            directory=files_dir,
+            mode=args.mode,
+            max_workers=args.workers,
+            rate_limit=args.rate_limit,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            access_log=args.access_log,
+        )
     server.serve_forever()
 
 

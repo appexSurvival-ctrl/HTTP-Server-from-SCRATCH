@@ -12,19 +12,21 @@ An HTTP/1.1 server written in Python using only the standard library (`socket`, 
   - `DELETE /files/<name>` removes files safely inside `--directory` (path traversal like `../` returns `403`).
 - **Compression:** Parses `Accept-Encoding` quality values (skipping `gzip;q=0`), compresses responses with `gzip`, caches the compressed bytes for static files, and skips redundant compression on already-compressed images.
 - **Byte ranges & conditional caching:** Supports `Range` (`206 Partial Content` / `416`), `If-None-Match`, and `If-Modified-Since` (`304 Not Modified`).
-- **Two concurrency engines (`--mode`):**
+- **Two concurrency engines (`--mode`) + multi-core workers (`--processes`):**
   - `threadpool`: Bounded `ThreadPoolExecutor` (`--workers 64`).
   - `selector`: Single-thread non-blocking I/O loop using `selectors.DefaultSelector` (including non-blocking TLS handshakes).
+  - `--processes N`: Shares one bound listening socket across `N` OS worker processes (`MultiProcessHttpServer`).
+- **Large file streaming & caching:** Files over `1 MB` stream via `socket.sendfile()` (or `64 KB` chunks over TLS / `selector`), while smaller files use a `64`-entry LRU cache with `ETag`, `Last-Modified`, `304`, and `Range` (`206`).
 - **Hardening:** Enforces `Host` headers on HTTP/1.1 (`400`), caps header (`16 KB`) and body (`10 MB`) sizes (`431`/`413`), optional per-IP rate limiting (`--rate-limit`), and optional HTTPS (`--tls-cert`, `--tls-key`).
-- **Built-in Web Inspector (`dashboard.py`):** Opening `http://127.0.0.1:4221` in a browser serves a small request/file inspector UI backed by `/api/stats`, `/api/files`, and `/stream`.
+- **Built-in Web Inspector (`dashboard.py`) + WebSocket (`GET /ws`):** Opening `http://127.0.0.1:4221` in a browser connects over RFC 6455 WebSockets (`101 Switching Protocols`) for instant telemetry push updates backed by `/api/stats`, `/api/files`, and `/stream`.
 
 ## Running Locally
 
 ```powershell
-# Start the server with the selectors event loop and open http://127.0.0.1:4221
-python server.py --port 4221 --mode selector
+# Start the server with 2 selector worker processes and open http://127.0.0.1:4221
+python server.py --port 4221 --mode selector --processes 2
 
-# Run the automated test suite (31 tests across both engines + TLS)
+# Run the automated test suite (36 tests across both engines, WebSockets, streaming, multi-process, TLS)
 python -m unittest test_server.py -v
 
 # Run the interactive CLI walkthrough and engine benchmark
@@ -35,5 +37,5 @@ python demo.py
 
 - `server.py` - Socket listener, HTTP/1.1 parser, router, file cache, rate limiter, and dual I/O engines
 - `dashboard.py` - Self-contained HTML/CSS/JS inspector UI
-- `test_server.py` - 31 unit and integration tests
+- `test_server.py` - 36 unit and integration tests
 - `demo.py` - Scripted walkthrough and `threadpool` vs `selector` benchmark
