@@ -1,41 +1,96 @@
 # HTTP/1.1 Server from Scratch
 
-An HTTP/1.1 server written in Python using only the standard library (`socket`, `selectors`, `concurrent.futures`, `ssl`, `gzip`). No web frameworks like Flask, FastAPI, or `http.server` are used.
+[![CI](https://github.com/harshitgit2008-ctrl/HTTP-Server-from-SCRATCH/actions/workflows/ci.yml/badge.svg)](https://github.com/harshitgit2008-ctrl/HTTP-Server-from-SCRATCH/actions/workflows/ci.yml)
 
-## What It Supports
+An HTTP/1.1 server built directly on raw Python TCP sockets (`socket`, `selectors`, `concurrent.futures`, `multiprocessing`, `ssl`, `gzip`) with zero external dependencies and no web frameworks (no Flask, FastAPI, or `http.server`).
 
-- **Core HTTP/1.1 routing:** `GET /`, `GET /echo/<text>`, `GET /user-agent`, and `404 Not Found` for unknown paths.
-- **Persistent and concurrent connections:** Keeps TCP connections open across sequential requests until `Connection: close` (or the 100-request cap), and handles multiple clients concurrently.
-- **File serving, uploads, and deletion (`--directory`):**
-  - `GET /files/<name>` returns files with `ETag`, `Last-Modified`, `Accept-Ranges: bytes`, and proper web MIME types for `.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.jpg`, `.ico` (`.txt` and unknown files use `application/octet-stream`).
-  - `POST /files/<name>` accepts `Content-Length` and `Transfer-Encoding: chunked` bodies and supports `Expect: 100-continue`.
-  - `DELETE /files/<name>` removes files safely inside `--directory` (path traversal like `../` returns `403`).
-- **Compression:** Parses `Accept-Encoding` quality values (skipping `gzip;q=0`), compresses responses with `gzip`, caches the compressed bytes for static files, and skips redundant compression on already-compressed images.
-- **Byte ranges & conditional caching:** Supports `Range` (`206 Partial Content` / `416`), `If-None-Match`, and `If-Modified-Since` (`304 Not Modified`).
-- **Two concurrency engines (`--mode`) + multi-core workers (`--processes`):**
-  - `threadpool`: Bounded `ThreadPoolExecutor` (`--workers 64`).
-  - `selector`: Single-thread non-blocking I/O loop using `selectors.DefaultSelector` (including non-blocking TLS handshakes).
-  - `--processes N`: Shares one bound listening socket across `N` OS worker processes (`MultiProcessHttpServer`).
-- **Large file streaming & caching:** Files over `1 MB` stream via `socket.sendfile()` (or `64 KB` chunks over TLS / `selector`), while smaller files use a `64`-entry LRU cache with `ETag`, `Last-Modified`, `304`, and `Range` (`206`).
-- **Hardening:** Enforces `Host` headers on HTTP/1.1 (`400`), caps header (`16 KB`) and body (`10 MB`) sizes (`431`/`413`), optional per-IP rate limiting (`--rate-limit`), and optional HTTPS (`--tls-cert`, `--tls-key`).
-- **Built-in Web Inspector (`dashboard.py`) + WebSocket (`GET /ws`):** Opening `http://127.0.0.1:4221` in a browser connects over RFC 6455 WebSockets (`101 Switching Protocols`) for instant telemetry push updates backed by `/api/stats`, `/api/files`, and `/stream`.
+## Features
 
-## Running Locally
+- TCP socket binding (`SO_REUSEADDR`) and raw `\r\n\r\n` HTTP/1.1 request framing
+- Persistent `Keep-Alive` loops (up to 100 requests or 30s idle timeout) and `Connection: close`
+- Concurrent connections via two interchangeable engines (`--mode threadpool` or `--mode selector`), plus multi-process socket sharing (`--processes N`)
+- `Accept-Encoding` negotiation (respecting `;q=` quality weights and skipping `q=0`) with `gzip` response compression
+- File serving, uploads, and deletion under `--directory` with path-traversal protection (`403`)
+- Web MIME types (`.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.jpg`, `.ico`) and `application/octet-stream` fallback
+- `ETag`, `Last-Modified`, `If-None-Match` / `If-Modified-Since` (`304 Not Modified`), `HEAD`, and `Range` byte slices (`206 Partial Content` / `416`)
+- `64`-entry LRU cache (with cached pre-compressed gzip variant) for files up to `1 MB`, and `sendfile()` / `64 KB` streaming for files over `1 MB`
+- `Transfer-Encoding: chunked` request decoding, chunked `/stream` responses, and `Expect: 100-continue`
+- RFC 9112 `Host` enforcement (`400`), `16 KB` header limit (`431`), `10 MB` body limit (`413`), sliding-window per-IP rate limiting (`429`), and optional HTTPS/TLS (`--tls-cert`, `--tls-key`)
+- Built-in local inspector UI (`GET /dashboard`, or `GET /` from a browser) updated live over RFC 6455 WebSockets (`GET /ws` -> `101 Switching Protocols`)
 
-```powershell
-# Start the server with 2 selector worker processes and open http://127.0.0.1:4221
-python server.py --port 4221 --mode selector --processes 2
+## Quick Start
 
-# Run the automated test suite (36 tests across both engines, WebSockets, streaming, multi-process, TLS)
+Start the server (single process keeps unified telemetry in the WebSocket UI):
+
+```bash
+python server.py --port 4221 --directory ./files --mode selector --access-log
+```
+
+Open `http://127.0.0.1:4221` in a browser for the inspector UI, or test from a terminal with `curl`:
+
+```bash
+# Basic routing, echo body, and header inspection
+curl -i http://127.0.0.1:4221/
+curl -i http://127.0.0.1:4221/echo/hello-world
+curl -i -H "User-Agent: test-client/1.0" http://127.0.0.1:4221/user-agent
+
+# File upload, download, byte range, and deletion
+curl -i -X POST -d "hello file world" http://127.0.0.1:4221/files/notes.txt
+curl -i http://127.0.0.1:4221/files/notes.txt
+curl -i -H "Range: bytes=0-4" http://127.0.0.1:4221/files/notes.txt
+curl -i -X DELETE http://127.0.0.1:4221/files/notes.txt
+
+# Gzip compression and persistent keep-alive connection reuse
+curl -i --compressed -H "Accept-Encoding: br, gzip" http://127.0.0.1:4221/echo/compress-me
+curl -v http://127.0.0.1:4221/echo/first http://127.0.0.1:4221/echo/second
+```
+
+*(On Windows PowerShell, use `curl.exe` instead of `curl`.)*
+
+## Routes
+
+| Method | Path | Behavior |
+|---|---|---|
+| `GET`, `HEAD` | `/` | `200 OK` (serves Inspector HTML when `Accept: text/html` is sent) |
+| `GET`, `HEAD` | `/dashboard` | Serves the Inspector UI |
+| `GET` | `/ws` | Upgrades to RFC 6455 WebSocket (`101 Switching Protocols`) for live stats |
+| `GET`, `HEAD` | `/echo/<text>` | Returns `<text>` as `text/plain` (supports `gzip`) |
+| `GET`, `HEAD` | `/user-agent` | Echoes the request `User-Agent` header |
+| `GET`, `HEAD` | `/files/<name>` | Downloads file (`200`, `206` for `Range`, `304` on matching cache headers) |
+| `POST` | `/files/<name>` | Saves request body to `--directory` (`201 Created`) |
+| `DELETE` | `/files/<name>` | Deletes file from `--directory` (`200 OK` JSON) |
+| `GET`, `HEAD` | `/stream` | Streams sample chunks with `Transfer-Encoding: chunked` |
+| `GET`, `HEAD` | `/api/stats` | Returns JSON server metrics |
+| `GET`, `HEAD` | `/api/files` | Returns JSON file list in `--directory` |
+
+## CLI Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--host` | `0.0.0.0` | Address to bind |
+| `--port` | `4221` | TCP port to listen on |
+| `--directory` | temp dir | Root directory for `/files/<name>` |
+| `--mode` | `threadpool` | `threadpool` or single-thread `selector` event loop |
+| `--workers` | `64` | Max threads in `threadpool` mode |
+| `--processes` | `1` | Number of worker processes sharing the listening socket |
+| `--rate-limit` | `0` | Max requests per second per IP (`0` disables) |
+| `--tls-cert`, `--tls-key` | `None` | PEM certificate and key paths for HTTPS |
+| `--access-log` | `False` | Print request logs to stdout |
+
+## Tests & Benchmark
+
+```bash
 python -m unittest test_server.py -v
-
-# Run the interactive CLI walkthrough and engine benchmark
 python demo.py
 ```
 
-## Project Layout
+`test_server.py` runs 36 tests covering all HTTP/1.1 stages, `ThreadPoolExecutor` and `selectors` engines, large-file streaming (`1.3 MB`), WebSocket `101` frames, rate limiting, multi-process workers, and TLS.
 
-- `server.py` - Socket listener, HTTP/1.1 parser, router, file cache, rate limiter, and dual I/O engines
-- `dashboard.py` - Self-contained HTML/CSS/JS inspector UI
-- `test_server.py` - 36 unit and integration tests
-- `demo.py` - Scripted walkthrough and `threadpool` vs `selector` benchmark
+## Files
+
+- `server.py` - Socket server, HTTP/1.1 & WebSocket parser, cache, rate limiter, and engines
+- `dashboard.py` - Built-in HTML/JS diagnostic page
+- `test_server.py` - 36-test suite
+- `demo.py` - End-to-end walkthrough and concurrency benchmark
+- `.github/workflows/ci.yml` - Automated test workflow on Linux and Windows
+- `LICENSE` - MIT License

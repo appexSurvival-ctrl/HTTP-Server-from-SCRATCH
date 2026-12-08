@@ -530,7 +530,33 @@ def _generate_test_cert(cert_path: Path, key_path: Path) -> bool:
         from Crypto.PublicKey import RSA
         from Crypto.Signature import pkcs1_15
     except ImportError:
-        return False
+        import shutil
+        import subprocess
+
+        openssl_bin = shutil.which("openssl")
+        if not openssl_bin:
+            return False
+        res = subprocess.run(
+            [
+                openssl_bin,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                str(key_path),
+                "-out",
+                str(cert_path),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
 
     key = RSA.generate(2048)
     key_path.write_bytes(key.export_key("PEM"))
