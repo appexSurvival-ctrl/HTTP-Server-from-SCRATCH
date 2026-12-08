@@ -161,8 +161,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="tags">
         <span class="tag">Engine: <strong id="engine-mode">loading...</strong></span>
+        <span class="tag">PID: <strong id="server-pid">-</strong></span>
         <span class="tag">Keep-Alive: <strong>enabled</strong></span>
-        <span class="tag">Gzip: <strong>enabled</strong></span>
+        <button class="sec" id="poll-btn" onclick="togglePolling()">Pause Poll</button>
+        <button class="sec" onclick="refreshAll()">Refresh</button>
       </div>
     </header>
 
@@ -204,7 +206,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="card">
         <h2>Files &amp; Byte Ranges (/files/*)</h2>
-        <p class="hint">Upload with <code>POST</code>, read full file or <code>Range: bytes=0-9</code>, or delete files below.</p>
+        <p class="hint">Upload with <code>POST</code> (writes directly to <code id="server-dir">disk</code>), read full or <code>Range: bytes=0-9</code>, or delete below.</p>
         <div class="row">
           <input type="text" id="file-name" value="notes.txt" placeholder="filename" />
           <button onclick="uploadFile()">POST</button>
@@ -312,7 +314,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     async function refreshFiles() {
       try {
-        const res = await fetch("/api/files");
+        const res = await fetch("/api/files?poll=1");
         const files = await res.json();
         const box = document.getElementById("file-list");
         if (!files.length) {
@@ -334,9 +336,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     async function refreshStats() {
       try {
-        const res = await fetch("/api/stats");
+        const res = await fetch("/api/stats?poll=1");
         const data = await res.json();
         document.getElementById("engine-mode").textContent = data.mode + (data.tls ? " + tls" : "");
+        document.getElementById("server-pid").textContent = data.pid || "-";
+        if (data.directory) document.getElementById("server-dir").textContent = data.directory;
         document.getElementById("st-reqs").textContent = data.total_requests;
         document.getElementById("st-active").textContent = data.active_connections;
         document.getElementById("st-conns").textContent = data.total_connections;
@@ -361,8 +365,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       refreshFiles();
     }
 
+    let pollTimer = null;
+    function togglePolling() {
+      const btn = document.getElementById("poll-btn");
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        btn.textContent = "Resume Poll";
+      } else {
+        pollTimer = setInterval(refreshAll, 1500);
+        btn.textContent = "Pause Poll";
+      }
+    }
+
     refreshAll();
-    setInterval(refreshAll, 1500);
+    pollTimer = setInterval(refreshAll, 1500);
   </script>
 </body>
 </html>

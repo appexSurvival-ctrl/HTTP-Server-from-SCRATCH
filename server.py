@@ -11,6 +11,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import selectors
 import socket
 import ssl
@@ -104,11 +105,13 @@ class HttpResponseData:
 class ServerMetrics:
     """Thread-safe telemetry collector exposed via GET /api/stats."""
 
-    def __init__(self, mode: str, tls_enabled: bool, access_log: bool = False) -> None:
+    def __init__(self, mode: str, tls_enabled: bool, access_log: bool = False, directory: Optional[Path] = None) -> None:
         self._lock = threading.Lock()
         self.mode = mode
         self.tls = tls_enabled
         self.access_log = access_log
+        self.pid = os.getpid()
+        self.directory = str(directory.resolve()) if directory else None
         self.total_connections = 0
         self.active_connections = 0
         self.total_requests = 0
@@ -167,6 +170,8 @@ class ServerMetrics:
             return {
                 "mode": self.mode,
                 "tls": self.tls,
+                "pid": self.pid,
+                "directory": self.directory,
                 "total_connections": self.total_connections,
                 "active_connections": self.active_connections,
                 "total_requests": self.total_requests,
@@ -755,16 +760,17 @@ def process_request(
         close_connection=close_conn,
     )
     latency_ms = (time.perf_counter() - t0) * 1000.0
-    metrics.on_request(
-        request.method,
-        path,
-        resp_data.status_code,
-        client_ip,
-        reused_socket=(requests_on_socket > 0),
-        bytes_sent=len(raw_resp),
-        latency_ms=latency_ms,
-        gzip_saved=gzip_saved,
-    )
+    if request.target not in ("/api/stats?poll=1", "/api/files?poll=1"):
+        metrics.on_request(
+            request.method,
+            path,
+            resp_data.status_code,
+            client_ip,
+            reused_socket=(requests_on_socket > 0),
+            bytes_sent=len(raw_resp),
+            latency_ms=latency_ms,
+            gzip_saved=gzip_saved,
+        )
     return raw_resp, close_conn
 
 
@@ -814,7 +820,12 @@ class HttpServer:
             ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
             self.ssl_context = ctx
 
-        self.metrics = ServerMetrics(mode=mode, tls_enabled=self.ssl_context is not None, access_log=access_log)
+        self.metrics = ServerMetrics(
+            mode=mode,
+            tls_enabled=self.ssl_context is not None,
+            access_log=access_log,
+            directory=self.files_dir,
+        )
         self._server_socket: Optional[socket.socket] = None
         self._running = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
