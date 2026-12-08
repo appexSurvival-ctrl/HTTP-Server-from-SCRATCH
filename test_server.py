@@ -245,7 +245,7 @@ class CoreStagesMixin:
             st, _, hdrs, body = recv_http_response(sock)
             self.assertEqual(st, 200)
             self.assertIn("text/html", hdrs.get("content-type", ""))
-            self.assertIn(b"PromptWars HTTP/1.1 Server Control Center", body)
+            self.assertIn(b"HTTP/1.1 Server Inspector", body)
 
             # Static web MIME types
             sock.sendall(b"GET /files/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")

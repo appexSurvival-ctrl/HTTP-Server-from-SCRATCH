@@ -1,16 +1,8 @@
-"""Scaled HTTP/1.1 Server built from scratch with Python's standard library.
+"""HTTP/1.1 server built from raw Python sockets and standard-library primitives.
 
-Supports all 13 core HTTP/1.1 stages plus production scaling upgrades:
-  - Dual concurrency engines: bounded ThreadPoolExecutor OR single-thread selectors event loop
-  - Built-in live Web Dashboard (GET / with browser Accept: text/html, or GET /dashboard)
-  - File management & telemetry APIs (GET /api/stats, GET /api/files, DELETE /files/<name>)
-  - Static web asset MIME types (.html, .css, .js, .json, .svg, .png, .jpg, .ico)
-  - RFC 9112 compliance: Host validation, Date, Last-Modified, If-Modified-Since, ETag (304),
-    Expect: 100-continue, Accept-Encoding q-value negotiation, HEAD, Byte-Range (206/416),
-    and Transfer-Encoding: chunked request decoding & response streaming (/stream)
-  - In-memory LRU file cache with pre-compressed gzip variant & mtime invalidation
-  - Security & hardening: header/body limits (431/413), pruning sliding-window rate limiter (429),
-    path-traversal guard (403), Keep-Alive limits, and optional TLS/HTTPS in both engines
+Implements routing, headers, concurrent & persistent connections, gzip compression,
+file serving/uploading, byte ranges, ETag/Last-Modified caching, chunked transfer
+encoding, rate limiting, optional TLS, and an inspector UI.
 """
 
 from __future__ import annotations
@@ -1106,7 +1098,7 @@ class HttpServer:
         bound_port = self.start()
         scheme = "https" if self.ssl_context else "http"
         print(f"HTTP/1.1 server ({self.mode}) listening on {scheme}://{self.host}:{bound_port}")
-        print(f"Live Web Dashboard: {scheme}://127.0.0.1:{bound_port}/dashboard")
+        print(f"Inspector UI: {scheme}://127.0.0.1:{bound_port}/dashboard")
         if self.files_dir is not None:
             print(f"Serving/storing files in: {self.files_dir.resolve()}")
         try:
@@ -1136,7 +1128,7 @@ class HttpServer:
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Scalable HTTP/1.1 Server built from scratch")
+    parser = argparse.ArgumentParser(description="HTTP/1.1 server over raw sockets")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 4221)")
     parser.add_argument("--directory", default=None, help="Directory for /files/<name> endpoints")
@@ -1156,7 +1148,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    files_dir = Path(args.directory) if args.directory else Path(tempfile.gettempdir()) / "promptwars_files"
+    files_dir = Path(args.directory) if args.directory else Path(tempfile.gettempdir()) / "http_server_files"
     files_dir.mkdir(parents=True, exist_ok=True)
     server = HttpServer(
         host=args.host,

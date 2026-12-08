@@ -1,259 +1,236 @@
-"""Self-contained interactive Web Dashboard served directly by our raw-socket HTTP/1.1 server."""
+"""Built-in request inspector and file console served by the HTTP/1.1 server."""
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PromptWars HTTP/1.1 Server — Live Control Center</title>
+  <title>HTTP/1.1 Server Inspector</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --card: #131c31;
-      --card-alt: #19243e;
-      --border: #263554;
-      --cyan: #22d3ee;
-      --blue: #6366f1;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --rose: #fb7185;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --mono: Consolas, "Courier New", monospace;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --primary: #0969da;
+      --green: #1a7f37;
+      --amber: #9a6700;
+      --red: #cf222e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 55%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      background: var(--bg);
       color: var(--text);
-      min-height: 100vh;
       padding: 24px;
+      line-height: 1.45;
     }
-    .container { max-width: 1220px; margin: 0 auto; }
+    .wrap { max-width: 1120px; margin: 0 auto; }
     header {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
-      align-items: center;
-      gap: 16px;
-      padding-bottom: 18px;
+      align-items: flex-end;
+      gap: 12px;
+      padding-bottom: 16px;
       border-bottom: 1px solid var(--border);
-      margin-bottom: 22px;
+      margin-bottom: 20px;
     }
-    .badge {
-      display: inline-block;
-      padding: 4px 10px;
-      border-radius: 999px;
+    h1 { font-size: 22px; font-weight: 600; }
+    .sub { font-size: 13.5px; color: var(--muted); margin-top: 3px; }
+    .tags { display: flex; gap: 8px; flex-wrap: wrap; }
+    .tag {
       font-size: 12px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      background: rgba(34, 211, 238, 0.14);
-      color: var(--cyan);
-      border: 1px solid rgba(34, 211, 238, 0.4);
-      margin-bottom: 6px;
-    }
-    h1 { font-size: 26px; font-weight: 700; }
-    .sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
-    .pill-row { display: flex; gap: 10px; flex-wrap: wrap; }
-    .pill {
-      background: var(--card);
+      padding: 4px 10px;
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 12px;
-      font-size: 13px;
+      border-radius: 6px;
       color: var(--muted);
     }
-    .pill strong { color: var(--green); }
-    .grid-4 {
+    .tag strong { color: var(--text); }
+    .stats {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 14px;
-      margin-bottom: 20px;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
     }
-    .stat-card {
-      background: var(--card);
+    .stat {
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-      position: relative;
-      overflow: hidden;
+      border-radius: 8px;
+      padding: 14px 16px;
     }
-    .stat-card::before {
-      content: "";
-      position: absolute;
-      top: 0; left: 0; right: 0; height: 3px;
-      background: var(--accent, var(--cyan));
-    }
-    .stat-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-    .stat-value { font-size: 28px; font-weight: 700; margin-top: 6px; font-family: var(--mono); }
-    .stat-note { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .grid-2 {
+    .stat-k { font-size: 12px; color: var(--muted); }
+    .stat-v { font-size: 24px; font-weight: 600; font-family: var(--mono); margin-top: 4px; }
+    .stat-s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-      gap: 18px;
-      margin-bottom: 20px;
+      gap: 16px;
+      margin-bottom: 16px;
     }
-    .panel {
-      background: var(--card);
+    .card {
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 18px;
+      border-radius: 8px;
+      padding: 16px;
     }
-    .panel h2 { font-size: 17px; margin-bottom: 10px; color: var(--cyan); }
+    .card h2 { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+    .hint { font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
     .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
     input[type="text"], textarea {
       flex: 1;
       min-width: 170px;
-      background: #090e1a;
+      background: var(--surface);
       border: 1px solid var(--border);
       color: var(--text);
-      border-radius: 8px;
-      padding: 9px 12px;
+      border-radius: 6px;
+      padding: 7px 10px;
       font-family: var(--mono);
-      font-size: 13px;
+      font-size: 12.5px;
     }
     button {
-      background: linear-gradient(135deg, var(--cyan), var(--blue));
-      color: #06101f;
-      border: none;
-      border-radius: 8px;
-      padding: 8px 13px;
-      font-weight: 700;
+      background: var(--primary);
+      color: #ffffff;
+      border: 1px solid rgba(27, 31, 36, 0.15);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-weight: 500;
       font-size: 12.5px;
       cursor: pointer;
     }
-    button.secondary {
-      background: var(--card-alt);
+    button.sec {
+      background: var(--surface-muted);
       color: var(--text);
-      border: 1px solid var(--border);
+      border-color: var(--border);
     }
-    button.danger {
-      background: rgba(251, 113, 133, 0.16);
-      color: var(--rose);
-      border: 1px solid rgba(251, 113, 133, 0.45);
-      padding: 4px 9px;
+    button.del {
+      background: #ffffff;
+      color: var(--red);
+      border-color: var(--border);
+      padding: 3px 8px;
       font-size: 11.5px;
     }
-    button:hover { opacity: 0.92; }
+    button:hover { filter: brightness(0.96); }
     pre {
-      background: #090e1a;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px;
+      background: #0d1117;
+      color: #e6edf3;
+      border-radius: 6px;
+      padding: 11px;
       font-family: var(--mono);
       font-size: 12px;
-      color: #cbd5e1;
       overflow-x: auto;
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 210px;
+      max-height: 205px;
     }
-    .list-box {
-      max-height: 230px;
+    .list {
+      max-height: 210px;
       overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      padding: 6px 10px;
       font-family: var(--mono);
       font-size: 12px;
-      background: #090e1a;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
     }
-    .list-item {
-      padding: 6px 4px;
-      border-bottom: 1px solid rgba(51, 65, 85, 0.45);
+    .item {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--border);
     }
-    .list-item:last-child { border-bottom: none; }
-    .status-2xx { color: var(--green); font-weight: 700; }
-    .status-3xx { color: var(--amber); font-weight: 700; }
-    .status-4xx { color: var(--rose); font-weight: 700; }
-    .hint { font-size: 12px; color: var(--muted); margin-bottom: 10px; line-height: 1.45; }
+    .item:last-child { border-bottom: none; }
     .meta { color: var(--muted); font-size: 11.5px; }
+    .c2 { color: var(--green); font-weight: 600; }
+    .c3 { color: var(--amber); font-weight: 600; }
+    .c4 { color: var(--red); font-weight: 600; }
   </style>
 </head>
 <body>
-  <div class="container">
+  <div class="wrap">
     <header>
       <div>
-        <span class="badge">LIVE CUSTOM HTTP/1.1 ENGINE</span>
-        <h1>PromptWars HTTP/1.1 Server Control Center</h1>
-        <p class="sub">Served directly from raw Python TCP sockets — zero Flask, zero Django, zero external HTTP frameworks.</p>
+        <h1>HTTP/1.1 Server Inspector</h1>
+        <p class="sub">Local test console running on our socket-based Python server.</p>
       </div>
-      <div class="pill-row">
-        <div class="pill">Engine: <strong id="engine-mode">loading...</strong></div>
-        <div class="pill">Protocol: <strong>HTTP/1.1 Keep-Alive</strong></div>
-        <div class="pill">RFC 9112: <strong>Host, Date, Range, ETag, Chunked</strong></div>
+      <div class="tags">
+        <span class="tag">Engine: <strong id="engine-mode">loading...</strong></span>
+        <span class="tag">Keep-Alive: <strong>enabled</strong></span>
+        <span class="tag">Gzip: <strong>enabled</strong></span>
       </div>
     </header>
 
-    <section class="grid-4">
-      <div class="stat-card" style="--accent: var(--cyan);">
-        <div class="stat-label">Total Requests</div>
-        <div class="stat-value" id="st-reqs">0</div>
-        <div class="stat-note">Served across all routes</div>
+    <section class="stats">
+      <div class="stat">
+        <div class="stat-k">Requests Handled</div>
+        <div class="stat-v" id="st-reqs">0</div>
+        <div class="stat-s">Across all endpoints</div>
       </div>
-      <div class="stat-card" style="--accent: var(--blue);">
-        <div class="stat-label">Active Connections</div>
-        <div class="stat-value" id="st-active">0</div>
-        <div class="stat-note">Total accepted: <span id="st-conns">0</span></div>
+      <div class="stat">
+        <div class="stat-k">Active Sockets</div>
+        <div class="stat-v" id="st-active">0</div>
+        <div class="stat-s">Total accepted: <span id="st-conns">0</span></div>
       </div>
-      <div class="stat-card" style="--accent: var(--green);">
-        <div class="stat-label">Gzip Bytes Saved</div>
-        <div class="stat-value" id="st-saved">0 B</div>
-        <div class="stat-note">Compressed responses: <span id="st-gzip">0</span></div>
+      <div class="stat">
+        <div class="stat-k">Gzip Savings</div>
+        <div class="stat-v" id="st-saved">0 B</div>
+        <div class="stat-s">Compressed responses: <span id="st-gzip">0</span></div>
       </div>
-      <div class="stat-card" style="--accent: var(--amber);">
-        <div class="stat-label">Cache Hits / Keep-Alive</div>
-        <div class="stat-value"><span id="st-cache">0</span> / <span id="st-ka">0</span></div>
-        <div class="stat-note">Pre-compressed LRU cache &amp; reused sockets</div>
+      <div class="stat">
+        <div class="stat-k">Cache Hits / Keep-Alive</div>
+        <div class="stat-v"><span id="st-cache">0</span> / <span id="st-ka">0</span></div>
+        <div class="stat-s">File cache &amp; reused connections</div>
       </div>
     </section>
 
-    <section class="grid-2">
-      <div class="panel">
-        <h2>1. Echo, Headers &amp; Wire Inspector</h2>
-        <p class="hint">Inspects raw HTTP response headers (<code>Date</code>, <code>Content-Encoding</code>, <code>Keep-Alive</code>) or tests <code>/stream</code> chunked encoding.</p>
+    <section class="grid">
+      <div class="card">
+        <h2>Request &amp; Header Inspector</h2>
+        <p class="hint">Check response headers (<code>Date</code>, <code>Content-Encoding</code>, <code>Keep-Alive</code>) or chunked streaming.</p>
         <div class="row">
-          <input type="text" id="echo-input" value="PromptWars-HTTP-Server-Demo-Repeated-Repeated-Repeated" />
-          <button onclick="runEcho()">Test /echo</button>
-          <button class="secondary" onclick="runUserAgent()">/user-agent</button>
-          <button class="secondary" onclick="runStream()">/stream (Chunked)</button>
+          <input type="text" id="echo-input" value="hello-http-server-repeated-repeated-repeated" />
+          <button onclick="runEcho()">GET /echo</button>
+          <button class="sec" onclick="runUserAgent()">/user-agent</button>
+          <button class="sec" onclick="runStream()">/stream</button>
         </div>
-        <pre id="echo-out">Click any button above to inspect the live HTTP/1.1 wire headers &amp; body...</pre>
+        <pre id="echo-out">Run a request above to view response headers and body.</pre>
       </div>
 
-      <div class="panel">
-        <h2>2. File Upload, Range &amp; Directory Explorer</h2>
-        <p class="hint">Upload via <code>POST /files/&lt;name&gt;</code>, fetch full or <code>Range: bytes=0-9</code>, or manage files in <code>--directory</code>.</p>
+      <div class="card">
+        <h2>Files &amp; Byte Ranges (/files/*)</h2>
+        <p class="hint">Upload with <code>POST</code>, read full file or <code>Range: bytes=0-9</code>, or delete files below.</p>
         <div class="row">
-          <input type="text" id="file-name" value="promptwars-demo.txt" placeholder="filename" />
+          <input type="text" id="file-name" value="notes.txt" placeholder="filename" />
           <button onclick="uploadFile()">POST</button>
-          <button class="secondary" onclick="downloadFile(false)">GET</button>
-          <button class="secondary" onclick="downloadFile(true)">Range 0-9</button>
+          <button class="sec" onclick="downloadFile(false)">GET</button>
+          <button class="sec" onclick="downloadFile(true)">Range 0-9</button>
         </div>
-        <textarea id="file-content" rows="2">Hello from the raw TCP HTTP/1.1 file server!</textarea>
-        <pre id="file-out" style="margin-top: 8px; margin-bottom: 10px;">Upload or fetch a file to inspect ETag, Last-Modified &amp; Range headers...</pre>
-        <div class="list-box" id="file-list">Loading directory...</div>
+        <textarea id="file-content" rows="2">Sample text uploaded through raw TCP sockets.</textarea>
+        <pre id="file-out" style="margin-top: 8px; margin-bottom: 10px;">Upload or fetch a file to inspect ETag and Last-Modified headers.</pre>
+        <div class="list" id="file-list">Loading files...</div>
       </div>
     </section>
 
-    <section class="grid-2">
-      <div class="panel">
-        <h2>3. Concurrency &amp; Keep-Alive Burst Test</h2>
-        <p class="hint">Fires 15 parallel requests from your browser to prove concurrent + persistent connection handling.</p>
+    <section class="grid">
+      <div class="card">
+        <h2>Concurrency Check</h2>
+        <p class="hint">Sends 15 parallel requests from the browser and measures total round-trip time.</p>
         <div class="row">
-          <button onclick="runConcurrencyBurst()">Run 15 Concurrent Requests</button>
+          <button onclick="runConcurrencyBurst()">Send 15 Parallel Requests</button>
         </div>
-        <pre id="burst-out">Ready to benchmark concurrent requests...</pre>
+        <pre id="burst-out">Click to run parallel requests.</pre>
       </div>
 
-      <div class="panel">
-        <h2>4. Live Request Telemetry Feed (Latency &amp; Wire Bytes)</h2>
-        <p class="hint">Auto-updates every 1.5 seconds from <code>GET /api/stats</code>.</p>
-        <div class="list-box" id="log-feed">Waiting for requests...</div>
+      <div class="card">
+        <h2>Recent Requests</h2>
+        <p class="hint">Polls <code>GET /api/stats</code> every 1.5s.</p>
+        <div class="list" id="log-feed">No requests yet.</div>
       </div>
     </section>
   </div>
@@ -290,7 +267,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function uploadFile() {
-      const name = document.getElementById("file-name").value.trim() || "demo.txt";
+      const name = document.getElementById("file-name").value.trim() || "notes.txt";
       const body = document.getElementById("file-content").value;
       const res = await fetch("/files/" + encodeURIComponent(name), {
         method: "POST",
@@ -303,7 +280,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function downloadFile(useRange, explicitName) {
-      const name = explicitName || document.getElementById("file-name").value.trim() || "demo.txt";
+      const name = explicitName || document.getElementById("file-name").value.trim() || "notes.txt";
       if (explicitName) document.getElementById("file-name").value = explicitName;
       const headers = useRange ? { "Range": "bytes=0-9" } : {};
       const res = await fetch("/files/" + encodeURIComponent(name), { headers });
@@ -324,12 +301,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function runConcurrencyBurst() {
       const t0 = performance.now();
       const jobs = Array.from({ length: 15 }, (_, i) =>
-        fetch(`/echo/burst-worker-${i + 1}`).then(r => r.text().then(b => `${r.status}:${b}`))
+        fetch(`/echo/worker-${i + 1}`).then(r => r.text().then(b => `${r.status}:${b}`))
       );
       const results = await Promise.all(jobs);
       const elapsed = (performance.now() - t0).toFixed(1);
       document.getElementById("burst-out").textContent =
-        `Completed 15 parallel requests in ${elapsed} ms\n` + results.join(" | ");
+        `Finished 15 parallel requests in ${elapsed} ms\n` + results.join(" | ");
       refreshAll();
     }
 
@@ -339,16 +316,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const files = await res.json();
         const box = document.getElementById("file-list");
         if (!files.length) {
-          box.innerHTML = '<span class="meta">No files in directory yet. Use POST above to upload one.</span>';
+          box.innerHTML = '<span class="meta">Directory is empty. Upload a file above.</span>';
           return;
         }
         box.innerHTML = files.map(f => {
           const safe = encodeURIComponent(f.name);
-          return `<div class="list-item">
+          return `<div class="item">
             <span><strong>${f.name}</strong> <span class="meta">(${f.size} B, ${f.mime_type})</span></span>
             <span>
-              <button class="secondary" style="padding:3px 8px;font-size:11px;" onclick="downloadFile(false, decodeURIComponent('${safe}'))">Inspect</button>
-              <button class="danger" onclick="deleteFile(decodeURIComponent('${safe}'))">Delete</button>
+              <button class="sec" style="padding:3px 8px;font-size:11.5px;" onclick="downloadFile(false, decodeURIComponent('${safe}'))">Open</button>
+              <button class="del" onclick="deleteFile(decodeURIComponent('${safe}'))">Delete</button>
             </span>
           </div>`;
         }).join("");
@@ -359,7 +336,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try {
         const res = await fetch("/api/stats");
         const data = await res.json();
-        document.getElementById("engine-mode").textContent = data.mode + (data.tls ? " + TLS" : "");
+        document.getElementById("engine-mode").textContent = data.mode + (data.tls ? " + tls" : "");
         document.getElementById("st-reqs").textContent = data.total_requests;
         document.getElementById("st-active").textContent = data.active_connections;
         document.getElementById("st-conns").textContent = data.total_connections;
@@ -370,12 +347,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const feed = document.getElementById("log-feed");
         feed.innerHTML = (data.recent_requests || []).slice().reverse().map(item => {
-          const cls = item.status < 300 ? "status-2xx" : (item.status < 400 ? "status-3xx" : "status-4xx");
-          return `<div class="list-item">
+          const cls = item.status < 300 ? "c2" : (item.status < 400 ? "c3" : "c4");
+          return `<div class="item">
             <span>${item.method} ${item.path} <span class="meta">(${item.bytes}B, ${item.latency_ms}ms)</span></span>
             <span class="${cls}">${item.status}</span>
           </div>`;
-        }).join("") || "No requests recorded yet.";
+        }).join("") || "No requests yet.";
       } catch (e) {}
     }
 

@@ -1,44 +1,39 @@
-# Build Your Own HTTP/1.1 Server (PromptWars Project)
+# HTTP/1.1 Server from Scratch
 
-A pure-Python HTTP/1.1 server built from scratch using only the Python standard library (`socket`, `selectors`, `concurrent.futures`, `threading`, `ssl`, `gzip`), paired with a **built-in live Web Control Center GUI**, production scaling & security features, an automated 26-test suite, a concurrency benchmark demo, and an 11-slide PowerPoint presentation (`HTTP_Server_PromptWars.pptx`).
+An HTTP/1.1 server written in Python using only the standard library (`socket`, `selectors`, `concurrent.futures`, `ssl`, `gzip`). No web frameworks like Flask, FastAPI, or `http.server` are used.
 
-## Implemented Core Stages (1–13)
+## What It Supports
 
-| # | Category | Stage | Implementation |
-|---|---|---|---|
-| 1 | Core | Bind to a port (`4221`) | `HttpServer.start()` with `SO_REUSEADDR` |
-| 2 | Core | Respond with `200 OK` | `GET /` -> `HTTP/1.1 200 OK\r\n\r\n` |
-| 3 | Core | Extract URL path | `try_parse_request_from_buffer()` + `route_request()` (`404 Not Found`) |
-| 4 | Core | Respond with body | `GET /echo/<str>` -> `text/plain` + `Content-Length` |
-| 5 | Core | Read header | `GET /user-agent` -> case-insensitive header lookup |
-| 6 | Concurrency | Concurrent connections | Bounded `ThreadPoolExecutor` or `selectors` event loop |
-| 7 | Files | Return a file | `GET /files/<filename>` with `--directory` |
-| 8 | Files | Read request body | `POST /files/<filename>` (`Content-Length` & `chunked`) -> `201 Created` |
-| 9 | Compression | Compression headers | Inspects `Accept-Encoding`, omits unsupported encodings |
-| 10 | Compression | Multiple compression schemes | Parses comma-separated `Accept-Encoding` and selects `gzip` |
-| 11 | Compression | Gzip compression | `gzip.compress()` + `Content-Encoding: gzip` + compressed `Content-Length` |
-| 12 | Persistent | Persistent connections | Keep-alive loop + `Keep-Alive` header + `Connection: close` |
-| 13 | Persistent | Concurrent persistent connections | Isolated per-socket buffers across concurrent clients |
+- **Core HTTP/1.1 routing:** `GET /`, `GET /echo/<text>`, `GET /user-agent`, and `404 Not Found` for unknown paths.
+- **Persistent and concurrent connections:** Keeps TCP connections open across sequential requests until `Connection: close` (or the 100-request cap), and handles multiple clients concurrently.
+- **File serving, uploads, and deletion (`--directory`):**
+  - `GET /files/<name>` returns files with `ETag`, `Last-Modified`, `Accept-Ranges: bytes`, and proper web MIME types for `.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.jpg`, `.ico` (`.txt` and unknown files use `application/octet-stream`).
+  - `POST /files/<name>` accepts `Content-Length` and `Transfer-Encoding: chunked` bodies and supports `Expect: 100-continue`.
+  - `DELETE /files/<name>` removes files safely inside `--directory` (path traversal like `../` returns `403`).
+- **Compression:** Parses `Accept-Encoding` quality values (skipping `gzip;q=0`), compresses responses with `gzip`, caches the compressed bytes for static files, and skips redundant compression on already-compressed images.
+- **Byte ranges & conditional caching:** Supports `Range` (`206 Partial Content` / `416`), `If-None-Match`, and `If-Modified-Since` (`304 Not Modified`).
+- **Two concurrency engines (`--mode`):**
+  - `threadpool`: Bounded `ThreadPoolExecutor` (`--workers 64`).
+  - `selector`: Single-thread non-blocking I/O loop using `selectors.DefaultSelector` (including non-blocking TLS handshakes).
+- **Hardening:** Enforces `Host` headers on HTTP/1.1 (`400`), caps header (`16 KB`) and body (`10 MB`) sizes (`431`/`413`), optional per-IP rate limiting (`--rate-limit`), and optional HTTPS (`--tls-cert`, `--tls-key`).
+- **Built-in Web Inspector (`dashboard.py`):** Opening `http://127.0.0.1:4221` in a browser serves a small request/file inspector UI backed by `/api/stats`, `/api/files`, and `/stream`.
 
-## Standout GUI & Production Scaling Upgrades
-
-- **Built-In Live Web Dashboard (`dashboard.py`)**: Open `http://127.0.0.1:4221` in any browser (or `/dashboard`) to inspect live `/api/stats` telemetry (latency & wire bytes), browse/delete files via `/api/files` & `DELETE /files/<name>`, inspect raw wire headers, test `/stream` (`Transfer-Encoding: chunked`), and fire a 15-request concurrency burst.
-- **Dual Concurrency Engines (`--mode`)**:
-  - `threadpool` (default): Bounded `ThreadPoolExecutor` (`--workers 64`).
-  - `selector`: Single-thread non-blocking `selectors.DefaultSelector` event loop (with non-blocking TLS handshake support).
-- **Static Web Site MIME Types & Smart Compression**: `.html`, `.css`, `.js`, `.json`, `.svg`, `.png`, `.jpg`, `.ico` served with proper `Content-Type` headers; skips redundant gzip on already-compressed image types and honors `q=0` in `Accept-Encoding`.
-- **HTTP/1.1 RFC & Caching**: `Host` header enforcement (`400`), `Date` + `Last-Modified` + `If-Modified-Since` / `ETag` (`304 Not Modified`), `Expect: 100-continue`, `HEAD`, bounded `OrderedDict` LRU file cache with pre-compressed gzip variant, and `Range` (`206 Partial Content` / `416`, with direct `seek`/`read` for large files).
-- **Security & Hardening**: Header limit (`431`), body limit (`413`), stale-IP pruning sliding-window rate limiter (`--rate-limit`, returns `429`), path-traversal guard (`403`), `--access-log`, and optional HTTPS/TLS (`--tls-cert`, `--tls-key`).
-
-## Quick Start
+## Running Locally
 
 ```powershell
-# 1. Start the server and open the live GUI at http://127.0.0.1:4221
+# Start the server with the selectors event loop and open http://127.0.0.1:4221
 python server.py --port 4221 --mode selector
 
-# 2. Run all 31 automated tests (both engines, RFC fixes, compression, range, rate limit, TLS)
+# Run the automated test suite (31 tests across both engines + TLS)
 python -m unittest test_server.py -v
 
-# 3. Run the live demo & ThreadPool vs Selectors benchmark
+# Run the interactive CLI walkthrough and engine benchmark
 python demo.py
 ```
+
+## Project Layout
+
+- `server.py` - Socket listener, HTTP/1.1 parser, router, file cache, rate limiter, and dual I/O engines
+- `dashboard.py` - Self-contained HTML/CSS/JS inspector UI
+- `test_server.py` - 31 unit and integration tests
+- `demo.py` - Scripted walkthrough and `threadpool` vs `selector` benchmark
