@@ -204,6 +204,19 @@ class TestHttpServerAllStages(unittest.TestCase):
             t.join(timeout=5.0)
         self.assertEqual(errors, [])
 
+    def test_14_edge_cases_security_and_empty_gzip(self) -> None:
+        with self._connect() as sock:
+            sock.sendall(b"GET /files/../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, _, _, _ = recv_http_response(sock)
+            self.assertEqual(status, 403)
+
+        with self._connect() as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+            status, _, headers, body = recv_http_response(sock)
+            self.assertEqual(status, 200)
+            self.assertNotIn("content-encoding", headers)
+            self.assertEqual(body, b"")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

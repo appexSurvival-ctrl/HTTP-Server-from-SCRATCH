@@ -159,7 +159,7 @@ def build_response(
 
     encoding = select_encoding(accept_encoding)
     payload = body
-    if encoding == "gzip":
+    if encoding == "gzip" and (body or content_type is not None):
         payload = gzip.compress(body)
         headers.append(("Content-Encoding", "gzip"))
 
