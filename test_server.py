@@ -246,6 +246,7 @@ class CoreStagesMixin:
             self.assertEqual(st, 200)
             self.assertIn("text/html", hdrs.get("content-type", ""))
             self.assertIn(b"HTTP/1.1 Server Inspector", body)
+            self.assertIn(b'hdrLines.join("\\n")', body)
 
             # Static web MIME types
             sock.sendall(b"GET /files/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")

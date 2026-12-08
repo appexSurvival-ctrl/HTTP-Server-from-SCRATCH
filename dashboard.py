@@ -1,6 +1,6 @@
 """Built-in request inspector and file console served by the HTTP/1.1 server."""
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
