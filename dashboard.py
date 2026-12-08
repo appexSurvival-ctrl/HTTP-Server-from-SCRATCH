@@ -29,7 +29,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       min-height: 100vh;
       padding: 24px;
     }
-    .container { max-width: 1200px; margin: 0 auto; }
+    .container { max-width: 1220px; margin: 0 auto; }
     header {
       display: flex;
       flex-wrap: wrap;
@@ -99,11 +99,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 12px;
       padding: 18px;
     }
-    .panel h2 { font-size: 17px; margin-bottom: 12px; color: var(--cyan); }
-    .row { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+    .panel h2 { font-size: 17px; margin-bottom: 10px; color: var(--cyan); }
+    .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
     input[type="text"], textarea {
       flex: 1;
-      min-width: 180px;
+      min-width: 170px;
       background: #090e1a;
       border: 1px solid var(--border);
       color: var(--text);
@@ -117,15 +117,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: #06101f;
       border: none;
       border-radius: 8px;
-      padding: 9px 15px;
+      padding: 8px 13px;
       font-weight: 700;
-      font-size: 13px;
+      font-size: 12.5px;
       cursor: pointer;
     }
     button.secondary {
       background: var(--card-alt);
       color: var(--text);
       border: 1px solid var(--border);
+    }
+    button.danger {
+      background: rgba(251, 113, 133, 0.16);
+      color: var(--rose);
+      border: 1px solid rgba(251, 113, 133, 0.45);
+      padding: 4px 9px;
+      font-size: 11.5px;
     }
     button:hover { opacity: 0.92; }
     pre {
@@ -141,8 +148,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       word-break: break-word;
       max-height: 210px;
     }
-    .log-list {
-      max-height: 250px;
+    .list-box {
+      max-height: 230px;
       overflow-y: auto;
       font-family: var(--mono);
       font-size: 12px;
@@ -151,18 +158,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 8px;
       padding: 10px;
     }
-    .log-item {
-      padding: 5px 4px;
+    .list-item {
+      padding: 6px 4px;
       border-bottom: 1px solid rgba(51, 65, 85, 0.45);
       display: flex;
       justify-content: space-between;
+      align-items: center;
       gap: 10px;
     }
-    .log-item:last-child { border-bottom: none; }
+    .list-item:last-child { border-bottom: none; }
     .status-2xx { color: var(--green); font-weight: 700; }
     .status-3xx { color: var(--amber); font-weight: 700; }
     .status-4xx { color: var(--rose); font-weight: 700; }
     .hint { font-size: 12px; color: var(--muted); margin-bottom: 10px; line-height: 1.45; }
+    .meta { color: var(--muted); font-size: 11.5px; }
   </style>
 </head>
 <body>
@@ -176,7 +185,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="pill-row">
         <div class="pill">Engine: <strong id="engine-mode">loading...</strong></div>
         <div class="pill">Protocol: <strong>HTTP/1.1 Keep-Alive</strong></div>
-        <div class="pill">Compression: <strong>Gzip</strong></div>
+        <div class="pill">RFC 9112: <strong>Host, Date, Range, ETag, Chunked</strong></div>
       </div>
     </header>
 
@@ -199,33 +208,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="stat-card" style="--accent: var(--amber);">
         <div class="stat-label">Cache Hits / Keep-Alive</div>
         <div class="stat-value"><span id="st-cache">0</span> / <span id="st-ka">0</span></div>
-        <div class="stat-note">LRU file cache hits &amp; reused sockets</div>
+        <div class="stat-note">Pre-compressed LRU cache &amp; reused sockets</div>
       </div>
     </section>
 
     <section class="grid-2">
       <div class="panel">
-        <h2>1. Echo &amp; Gzip Inspector (/echo/&lt;text&gt;)</h2>
-        <p class="hint">Sends a request to <code>/echo/...</code> and inspects headers, Content-Encoding, and byte compression.</p>
+        <h2>1. Echo, Headers &amp; Wire Inspector</h2>
+        <p class="hint">Inspects raw HTTP response headers (<code>Date</code>, <code>Content-Encoding</code>, <code>Keep-Alive</code>) or tests <code>/stream</code> chunked encoding.</p>
         <div class="row">
           <input type="text" id="echo-input" value="PromptWars-HTTP-Server-Demo-Repeated-Repeated-Repeated" />
-          <button onclick="runEcho()">Test Echo</button>
-          <button class="secondary" onclick="runUserAgent()">Check /user-agent</button>
+          <button onclick="runEcho()">Test /echo</button>
+          <button class="secondary" onclick="runUserAgent()">/user-agent</button>
+          <button class="secondary" onclick="runStream()">/stream (Chunked)</button>
         </div>
-        <pre id="echo-out">Click "Test Echo" to send a live request...</pre>
+        <pre id="echo-out">Click any button above to inspect the live HTTP/1.1 wire headers &amp; body...</pre>
       </div>
 
       <div class="panel">
-        <h2>2. File Upload, Download &amp; Byte Range (/files/*)</h2>
-        <p class="hint">Uploads via <code>POST /files/&lt;name&gt;</code> (201 Created) and reads back via <code>GET</code> or partial <code>Range</code>.</p>
+        <h2>2. File Upload, Range &amp; Directory Explorer</h2>
+        <p class="hint">Upload via <code>POST /files/&lt;name&gt;</code>, fetch full or <code>Range: bytes=0-9</code>, or manage files in <code>--directory</code>.</p>
         <div class="row">
           <input type="text" id="file-name" value="promptwars-demo.txt" placeholder="filename" />
-          <button onclick="uploadFile()">POST Upload</button>
-          <button class="secondary" onclick="downloadFile(false)">GET Full</button>
-          <button class="secondary" onclick="downloadFile(true)">GET Range 0-9</button>
+          <button onclick="uploadFile()">POST</button>
+          <button class="secondary" onclick="downloadFile(false)">GET</button>
+          <button class="secondary" onclick="downloadFile(true)">Range 0-9</button>
         </div>
         <textarea id="file-content" rows="2">Hello from the raw TCP HTTP/1.1 file server!</textarea>
-        <pre id="file-out" style="margin-top: 10px;">Upload or fetch a file to inspect response headers &amp; ETag...</pre>
+        <pre id="file-out" style="margin-top: 8px; margin-bottom: 10px;">Upload or fetch a file to inspect ETag, Last-Modified &amp; Range headers...</pre>
+        <div class="list-box" id="file-list">Loading directory...</div>
       </div>
     </section>
 
@@ -240,35 +251,42 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="panel">
-        <h2>4. Live Request Telemetry Feed</h2>
+        <h2>4. Live Request Telemetry Feed (Latency &amp; Wire Bytes)</h2>
         <p class="hint">Auto-updates every 1.5 seconds from <code>GET /api/stats</code>.</p>
-        <div class="log-list" id="log-feed">Waiting for requests...</div>
+        <div class="list-box" id="log-feed">Waiting for requests...</div>
       </div>
     </section>
   </div>
 
   <script>
+    function formatWireResponse(method, path, res, bodyText) {
+      const hdrLines = [];
+      res.headers.forEach((v, k) => hdrLines.push(`${k}: ${v}`));
+      return `> ${method} ${path} HTTP/1.1\n< HTTP/1.1 ${res.status} ${res.statusText}\n` +
+        hdrLines.join("\n") + `\n\n${bodyText}`;
+    }
+
     async function runEcho() {
       const val = encodeURIComponent(document.getElementById("echo-input").value || "hello");
-      const res = await fetch("/echo/" + val);
+      const path = "/echo/" + val;
+      const res = await fetch(path);
       const text = await res.text();
-      const enc = res.headers.get("content-encoding") || "none";
-      const clen = res.headers.get("content-length") || text.length;
-      document.getElementById("echo-out").textContent =
-        `Status: ${res.status} ${res.statusText}\n` +
-        `Content-Type: ${res.headers.get("content-type")}\n` +
-        `Content-Encoding: ${enc}\n` +
-        `Wire Content-Length: ${clen} bytes | Decoded Length: ${text.length} chars\n` +
-        `Body: ${text}`;
-      refreshStats();
+      document.getElementById("echo-out").textContent = formatWireResponse("GET", path, res, text);
+      refreshAll();
     }
 
     async function runUserAgent() {
       const res = await fetch("/user-agent");
       const text = await res.text();
-      document.getElementById("echo-out").textContent =
-        `Status: ${res.status} ${res.statusText}\nUser-Agent detected by server:\n${text}`;
-      refreshStats();
+      document.getElementById("echo-out").textContent = formatWireResponse("GET", "/user-agent", res, text);
+      refreshAll();
+    }
+
+    async function runStream() {
+      const res = await fetch("/stream");
+      const text = await res.text();
+      document.getElementById("echo-out").textContent = formatWireResponse("GET", "/stream", res, text);
+      refreshAll();
     }
 
     async function uploadFile() {
@@ -281,21 +299,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
       document.getElementById("file-out").textContent =
         `POST /files/${name} -> ${res.status} ${res.statusText}`;
-      refreshStats();
+      refreshAll();
     }
 
-    async function downloadFile(useRange) {
-      const name = document.getElementById("file-name").value.trim() || "demo.txt";
+    async function downloadFile(useRange, explicitName) {
+      const name = explicitName || document.getElementById("file-name").value.trim() || "demo.txt";
+      if (explicitName) document.getElementById("file-name").value = explicitName;
       const headers = useRange ? { "Range": "bytes=0-9" } : {};
       const res = await fetch("/files/" + encodeURIComponent(name), { headers });
       const text = await res.text();
       document.getElementById("file-out").textContent =
-        `GET /files/${name} -> ${res.status} ${res.statusText}\n` +
-        `Content-Type: ${res.headers.get("content-type")}\n` +
-        `ETag: ${res.headers.get("etag") || "n/a"}\n` +
-        `Content-Range: ${res.headers.get("content-range") || "full"}\n` +
-        `Body: ${text}`;
-      refreshStats();
+        formatWireResponse("GET", "/files/" + name, res, text);
+      refreshAll();
+    }
+
+    async function deleteFile(name) {
+      const res = await fetch("/files/" + encodeURIComponent(name), { method: "DELETE" });
+      const text = await res.text();
+      document.getElementById("file-out").textContent =
+        `DELETE /files/${name} -> ${res.status} ${res.statusText}\n${text}`;
+      refreshAll();
     }
 
     async function runConcurrencyBurst() {
@@ -307,7 +330,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const elapsed = (performance.now() - t0).toFixed(1);
       document.getElementById("burst-out").textContent =
         `Completed 15 parallel requests in ${elapsed} ms\n` + results.join(" | ");
-      refreshStats();
+      refreshAll();
+    }
+
+    async function refreshFiles() {
+      try {
+        const res = await fetch("/api/files");
+        const files = await res.json();
+        const box = document.getElementById("file-list");
+        if (!files.length) {
+          box.innerHTML = '<span class="meta">No files in directory yet. Use POST above to upload one.</span>';
+          return;
+        }
+        box.innerHTML = files.map(f => {
+          const safe = encodeURIComponent(f.name);
+          return `<div class="list-item">
+            <span><strong>${f.name}</strong> <span class="meta">(${f.size} B, ${f.mime_type})</span></span>
+            <span>
+              <button class="secondary" style="padding:3px 8px;font-size:11px;" onclick="downloadFile(false, decodeURIComponent('${safe}'))">Inspect</button>
+              <button class="danger" onclick="deleteFile(decodeURIComponent('${safe}'))">Delete</button>
+            </span>
+          </div>`;
+        }).join("");
+      } catch (e) {}
     }
 
     async function refreshStats() {
@@ -326,13 +371,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const feed = document.getElementById("log-feed");
         feed.innerHTML = (data.recent_requests || []).slice().reverse().map(item => {
           const cls = item.status < 300 ? "status-2xx" : (item.status < 400 ? "status-3xx" : "status-4xx");
-          return `<div class="log-item"><span>${item.method} ${item.path} (${item.client})</span><span class="${cls}">${item.status}</span></div>`;
+          return `<div class="list-item">
+            <span>${item.method} ${item.path} <span class="meta">(${item.bytes}B, ${item.latency_ms}ms)</span></span>
+            <span class="${cls}">${item.status}</span>
+          </div>`;
         }).join("") || "No requests recorded yet.";
       } catch (e) {}
     }
 
-    refreshStats();
-    setInterval(refreshStats, 1500);
+    function refreshAll() {
+      refreshStats();
+      refreshFiles();
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 1500);
   </script>
 </body>
 </html>
