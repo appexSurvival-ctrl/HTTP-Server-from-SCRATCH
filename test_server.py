@@ -1,20 +1,26 @@
-"""Comprehensive test suite covering all 13 HTTP/1.1 server stages."""
+"""Comprehensive test suite covering all 13 core stages plus scaling & GUI upgrades."""
 
 from __future__ import annotations
 
 import gzip
+import json
+import shutil
 import socket
+import ssl
+import subprocess
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from typing import Dict, Tuple
 
-from server import HttpServer
+from server import HttpServer, MAX_BODY_BYTES, MAX_HEADER_BYTES
 
 
-def recv_http_response(sock: socket.socket) -> Tuple[int, str, Dict[str, str], bytes]:
-    """Read a single HTTP/1.1 response from an open TCP socket."""
+def recv_http_response(
+    sock: socket.socket, is_head: bool = False
+) -> Tuple[int, str, Dict[str, str], bytes]:
+    """Read a single HTTP/1.1 response from an open TCP/TLS socket."""
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(4096)
@@ -36,6 +42,9 @@ def recv_http_response(sock: socket.socket) -> Tuple[int, str, Dict[str, str], b
         name, value = line.decode("latin-1").split(":", 1)
         headers[name.strip().lower()] = value.strip()
 
+    if is_head or status_code == 304:
+        return status_code, reason, headers, b""
+
     content_length = int(headers.get("content-length", "0"))
     while len(rest) < content_length:
         chunk = sock.recv(4096)
@@ -43,16 +52,26 @@ def recv_http_response(sock: socket.socket) -> Tuple[int, str, Dict[str, str], b
             break
         rest.extend(chunk)
 
-    body = bytes(rest[:content_length])
-    return status_code, reason, headers, body
+    return status_code, reason, headers, bytes(rest[:content_length])
 
 
-class TestHttpServerAllStages(unittest.TestCase):
+class CoreStagesMixin:
+    """Shared tests run against both ThreadPool and Selectors engines."""
+
+    server_mode = "threadpool"
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.files_path = Path(self.temp_dir.name)
         (self.files_path / "hello.txt").write_text("Hello from file!", encoding="utf-8")
-        self.server = HttpServer(host="127.0.0.1", port=0, directory=self.files_path)
+        (self.files_path / "index.html").write_text("<h1>Static Site Works</h1>", encoding="utf-8")
+        (self.files_path / "app.js").write_text("console.log('ok');", encoding="utf-8")
+        self.server = HttpServer(
+            host="127.0.0.1",
+            port=0,
+            directory=self.files_path,
+            mode=self.server_mode,
+        )
         self.port = self.server.start()
 
     def tearDown(self) -> None:
@@ -114,8 +133,10 @@ class TestHttpServerAllStages(unittest.TestCase):
                 t.start()
             for t in threads:
                 t.join(timeout=5.0)
+
             self.assertEqual(errors, [])
             self.assertEqual(len(results), 10)
+            self.assertTrue(all(st == 200 for st, _ in results))
         finally:
             idle_sock.close()
 
@@ -127,61 +148,45 @@ class TestHttpServerAllStages(unittest.TestCase):
             self.assertEqual(headers.get("content-type"), "application/octet-stream")
             self.assertEqual(body, b"Hello from file!")
 
+        with self._connect() as sock:
+            sock.sendall(b"GET /files/missing.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            status, _, _, _ = recv_http_response(sock)
+            self.assertEqual(status, 404)
+
     def test_08_read_request_body_post_file(self) -> None:
         payload = b"1234567890abcdef"
         with self._connect() as sock:
             req = (
                 f"POST /files/upload.bin HTTP/1.1\r\n"
-                f"Host: localhost\r\nContent-Length: {len(payload)}\r\n\r\n"
+                f"Host: localhost\r\n"
+                f"Content-Length: {len(payload)}\r\n\r\n"
             ).encode("ascii") + payload
             sock.sendall(req)
             status, reason, _, _ = recv_http_response(sock)
             self.assertEqual((status, reason), (201, "Created"))
         self.assertEqual((self.files_path / "upload.bin").read_bytes(), payload)
 
-    def test_09_compression_headers_invalid_and_valid(self) -> None:
+    def test_09_to_11_http_compression(self) -> None:
         with self._connect() as sock:
             sock.sendall(
                 b"GET /echo/abc HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: invalid-encoding\r\n\r\n"
             )
-            status, _, headers, body = recv_http_response(sock)
-            self.assertEqual((status, body), (200, b"abc"))
-            self.assertNotIn("content-encoding", headers)
+            st, _, hdrs, body = recv_http_response(sock)
+            self.assertEqual((st, body), (200, b"abc"))
+            self.assertNotIn("content-encoding", hdrs)
 
-    def test_10_multiple_compression_schemes(self) -> None:
-        with self._connect() as sock:
             sock.sendall(
-                b"GET /echo/abc HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: invalid-1, gzip, invalid-2\r\n\r\n"
+                b"GET /echo/promptwars-compression HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Accept-Encoding: invalid-1, gzip, invalid-2\r\n\r\n"
             )
-            status, _, headers, body = recv_http_response(sock)
-            self.assertEqual(status, 200)
-            self.assertEqual(headers.get("content-encoding"), "gzip")
-            self.assertEqual(gzip.decompress(body), b"abc")
+            st2, _, hdrs2, body2 = recv_http_response(sock)
+            self.assertEqual(st2, 200)
+            self.assertEqual(hdrs2.get("content-encoding"), "gzip")
+            self.assertEqual(int(hdrs2["content-length"]), len(body2))
+            self.assertEqual(gzip.decompress(body2), b"promptwars-compression")
 
-    def test_11_gzip_compression_payload_and_length(self) -> None:
-        text = "promptwars-http-server-compression-test"
-        with self._connect() as sock:
-            sock.sendall(
-                f"GET /echo/{text} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n".encode("ascii")
-            )
-            status, _, headers, body = recv_http_response(sock)
-            self.assertEqual(status, 200)
-            self.assertEqual(int(headers["content-length"]), len(body))
-            self.assertEqual(gzip.decompress(body).decode("utf-8"), text)
-
-    def test_12_persistent_connections_and_close(self) -> None:
-        with self._connect() as sock:
-            sock.sendall(b"GET /echo/first HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            s1, _, _, b1 = recv_http_response(sock)
-            self.assertEqual((s1, b1), (200, b"first"))
-
-            sock.sendall(b"GET /echo/last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            s2, _, h2, b2 = recv_http_response(sock)
-            self.assertEqual((s2, b2), (200, b"last"))
-            self.assertEqual(h2.get("connection"), "close")
-            self.assertEqual(sock.recv(1024), b"")
-
-    def test_13_concurrent_persistent_connections(self) -> None:
+    def test_12_and_13_persistent_and_concurrent_persistent(self) -> None:
         errors = []
 
         def persistent_client(cid: int) -> None:
@@ -189,11 +194,17 @@ class TestHttpServerAllStages(unittest.TestCase):
                 with self._connect() as sock:
                     for step in range(4):
                         close_hdr = "Connection: close\r\n" if step == 3 else ""
-                        req = f"GET /echo/c{cid}-r{step} HTTP/1.1\r\nHost: localhost\r\n{close_hdr}\r\n".encode("ascii")
+                        req = (
+                            f"GET /echo/c{cid}-r{step} HTTP/1.1\r\n"
+                            f"Host: localhost\r\n{close_hdr}\r\n"
+                        ).encode("ascii")
                         sock.sendall(req)
-                        status, _, _, body = recv_http_response(sock)
-                        self.assertEqual(status, 200)
+                        st, _, hdrs, body = recv_http_response(sock)
+                        self.assertEqual(st, 200)
                         self.assertEqual(body.decode("ascii"), f"c{cid}-r{step}")
+                        if step == 3:
+                            self.assertEqual(hdrs.get("connection"), "close")
+                    self.assertEqual(sock.recv(1024), b"")
             except Exception as exc:
                 errors.append(exc)
 
@@ -204,18 +215,216 @@ class TestHttpServerAllStages(unittest.TestCase):
             t.join(timeout=5.0)
         self.assertEqual(errors, [])
 
-    def test_14_edge_cases_security_and_empty_gzip(self) -> None:
+    def test_14_web_dashboard_mime_and_stats_api(self) -> None:
         with self._connect() as sock:
-            sock.sendall(b"GET /files/../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            status, _, _, _ = recv_http_response(sock)
-            self.assertEqual(status, 403)
+            # Browser Accept: text/html on / serves Dashboard UI
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n")
+            st, _, hdrs, body = recv_http_response(sock)
+            self.assertEqual(st, 200)
+            self.assertIn("text/html", hdrs.get("content-type", ""))
+            self.assertIn(b"PromptWars HTTP/1.1 Server Control Center", body)
 
+            # Static web MIME types
+            sock.sendall(b"GET /files/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_h, _, hdrs_h, body_h = recv_http_response(sock)
+            self.assertEqual(st_h, 200)
+            self.assertEqual(hdrs_h.get("content-type"), "text/html; charset=utf-8")
+            self.assertIn(b"Static Site Works", body_h)
+
+            sock.sendall(b"GET /files/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_js, _, hdrs_js, _ = recv_http_response(sock)
+            self.assertEqual(st_js, 200)
+            self.assertEqual(hdrs_js.get("content-type"), "application/javascript; charset=utf-8")
+
+            # Live telemetry API
+            sock.sendall(b"GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_api, _, hdrs_api, body_api = recv_http_response(sock)
+            self.assertEqual(st_api, 200)
+            self.assertIn("application/json", hdrs_api.get("content-type", ""))
+            stats = json.loads(body_api.decode("utf-8"))
+            self.assertEqual(stats["mode"], self.server_mode)
+            self.assertGreaterEqual(stats["total_requests"], 3)
+            self.assertGreaterEqual(stats["keepalive_reuses"], 2)
+
+    def test_15_head_etag_304_cache_and_byte_range(self) -> None:
         with self._connect() as sock:
-            sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
-            status, _, headers, body = recv_http_response(sock)
-            self.assertEqual(status, 200)
-            self.assertNotIn("content-encoding", headers)
-            self.assertEqual(body, b"")
+            # HEAD request
+            sock.sendall(b"HEAD /files/hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_hd, _, hdrs_hd, body_hd = recv_http_response(sock, is_head=True)
+            self.assertEqual(st_hd, 200)
+            self.assertEqual(body_hd, b"")
+            self.assertEqual(hdrs_hd.get("content-length"), "16")
+            etag = hdrs_hd["etag"]
+
+            # Conditional If-None-Match -> 304 Not Modified (also hits LRU cache)
+            sock.sendall(
+                f"GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\n\r\n".encode()
+            )
+            st_304, _, _, body_304 = recv_http_response(sock)
+            self.assertEqual((st_304, body_304), (304, b""))
+
+            # Byte Range request -> 206 Partial Content
+            sock.sendall(
+                b"GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\n\r\n"
+            )
+            st_206, _, hdrs_206, body_206 = recv_http_response(sock)
+            self.assertEqual((st_206, body_206), (206, b"Hello"))
+            self.assertEqual(hdrs_206.get("content-range"), "bytes 0-4/16")
+
+            # Invalid Range -> 416 Range Not Satisfiable
+            sock.sendall(
+                b"GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-200\r\n\r\n"
+            )
+            st_416, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_416, 416)
+
+    def test_16_chunked_upload_and_security_limits(self) -> None:
+        with self._connect() as sock:
+            # Transfer-Encoding: chunked POST
+            chunked_req = (
+                b"POST /files/chunked.txt HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"6\r\nHello \r\n"
+                b"9\r\nChunked!!\r\n"
+                b"0\r\n\r\n"
+            )
+            sock.sendall(chunked_req)
+            st, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st, 201)
+            self.assertEqual((self.files_path / "chunked.txt").read_bytes(), b"Hello Chunked!!")
+
+            # Path traversal -> 403
+            sock.sendall(b"GET /files/../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_403, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_403, 403)
+
+            # Unsupported method -> 405
+            sock.sendall(b"DELETE /echo/abc HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_405, _, hdrs_405, _ = recv_http_response(sock)
+            self.assertEqual(st_405, 405)
+            self.assertIn("GET", hdrs_405.get("allow", ""))
+
+        # Oversized Content-Length -> 413
+        with self._connect() as sock:
+            sock.sendall(
+                f"POST /files/huge.bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: {MAX_BODY_BYTES + 1}\r\n\r\n".encode()
+            )
+            st_413, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_413, 413)
+
+        # Oversized Headers -> 431
+        with self._connect() as sock:
+            big_hdr = b"X-Big: " + (b"a" * (MAX_HEADER_BYTES + 64)) + b"\r\n\r\n"
+            sock.sendall(b"GET / HTTP/1.1\r\n" + big_hdr)
+            st_431, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_431, 431)
+
+
+class TestThreadPoolEngine(CoreStagesMixin, unittest.TestCase):
+    server_mode = "threadpool"
+
+
+class TestSelectorEventLoopEngine(CoreStagesMixin, unittest.TestCase):
+    server_mode = "selector"
+
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _der_tlv(tag: int, val: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(val)) + val
+
+
+def _der_int(n: int) -> bytes:
+    b = n.to_bytes(max(1, (n.bit_length() + 8) // 8), "big")
+    return _der_tlv(0x02, b)
+
+
+def _generate_test_cert(cert_path: Path, key_path: Path) -> bool:
+    """Generate a valid self-signed RSA X.509 certificate in PEM format."""
+    try:
+        import base64
+        from Crypto.Hash import SHA256
+        from Crypto.PublicKey import RSA
+        from Crypto.Signature import pkcs1_15
+    except ImportError:
+        return False
+
+    key = RSA.generate(2048)
+    key_path.write_bytes(key.export_key("PEM"))
+
+    # AlgorithmIdentifier: sha256WithRSAEncryption (1.2.840.113549.1.1.11) + NULL
+    oid_sha256_rsa = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00"
+    alg_id = _der_tlv(0x30, oid_sha256_rsa)
+
+    # Subject / Issuer: CN=127.0.0.1
+    oid_cn = b"\x06\x03\x55\x04\x03" + _der_tlv(0x0C, b"127.0.0.1")
+    name = _der_tlv(0x30, _der_tlv(0x31, _der_tlv(0x30, oid_cn)))
+
+    # Validity: UTCTime 2025-01-01 to 2035-01-01
+    validity = _der_tlv(0x30, _der_tlv(0x17, b"250101000000Z") + _der_tlv(0x17, b"350101000000Z"))
+
+    # SubjectPublicKeyInfo (DER from pycryptodome)
+    spki = key.publickey().export_key("DER")
+
+    tbs = _der_tlv(
+        0x30,
+        _der_tlv(0xA0, _der_int(2))  # v3
+        + _der_int(1)
+        + alg_id
+        + name
+        + validity
+        + name
+        + spki,
+    )
+    sig = pkcs1_15.new(key).sign(SHA256.new(tbs))
+    cert_der = _der_tlv(0x30, tbs + alg_id + _der_tlv(0x03, b"\x00" + sig))
+    b64 = base64.encodebytes(cert_der).decode("ascii")
+    cert_path.write_text(f"-----BEGIN CERTIFICATE-----\n{b64}-----END CERTIFICATE-----\n", encoding="ascii")
+    return True
+
+
+class TestHardeningAndTLS(unittest.TestCase):
+    def test_rate_limiter_429(self) -> None:
+        srv = HttpServer(host="127.0.0.1", port=0, mode="threadpool", rate_limit=3)
+        port = srv.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                statuses = []
+                for _ in range(4):
+                    sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    st, _, _, _ = recv_http_response(sock)
+                    statuses.append(st)
+                self.assertEqual(statuses[:3], [200, 200, 200])
+                self.assertEqual(statuses[3], 429)
+        finally:
+            srv.stop()
+
+    def test_https_tls_support(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cert = tmp_path / "cert.pem"
+            key = tmp_path / "key.pem"
+            if not _generate_test_cert(cert, key):
+                self.skipTest("pycryptodome required for self-signed TLS test")
+            srv = HttpServer(host="127.0.0.1", port=0, tls_cert=cert, tls_key=key)
+            port = srv.start()
+            try:
+                client_ctx = ssl.create_default_context()
+                client_ctx.check_hostname = False
+                client_ctx.verify_mode = ssl.CERT_NONE
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
+                    with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls_sock:
+                        tls_sock.sendall(b"GET /echo/secure-tls HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        st, _, _, body = recv_http_response(tls_sock)
+                        self.assertEqual((st, body), (200, b"secure-tls"))
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":
