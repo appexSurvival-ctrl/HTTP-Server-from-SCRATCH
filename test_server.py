@@ -497,6 +497,78 @@ class CoreStagesMixin:
             # Send masked close frame (0x8)
             sock.sendall(bytes([0x88, 0x80]) + mask)
 
+    def test_21_static_index_rest_crud_api_and_form_web_app(self) -> None:
+        with self._connect() as sock:
+            # 1. GET /files/ serves index.html automatically (Simple Web Server)
+            sock.sendall(b"GET /files/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_idx, _, hdrs_idx, body_idx = recv_http_response(sock)
+            self.assertEqual(st_idx, 200)
+            self.assertIn("text/html", hdrs_idx.get("content-type", ""))
+            self.assertIn(b"Static Site Works", body_idx)
+
+            # Subdirectory without index.html renders directory listing
+            sub = self.files_path / "docs"
+            sub.mkdir()
+            (sub / "guide.txt").write_text("hi", encoding="utf-8")
+            sock.sendall(b"GET /files/docs/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_dir, _, _, body_dir = recv_http_response(sock)
+            self.assertEqual(st_dir, 200)
+            self.assertIn(b"guide.txt", body_dir)
+
+            # 2. RESTful JSON CRUD API (/api/notes)
+            create_body = b'{"title":"First","body":"Hello REST"}'
+            sock.sendall(
+                f"POST /api/notes HTTP/1.1\r\nHost: localhost\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(create_body)}\r\n\r\n".encode()
+                + create_body
+            )
+            st_c, _, _, b_c = recv_http_response(sock)
+            self.assertEqual(st_c, 201)
+            created = json.loads(b_c.decode("utf-8"))
+            nid = created["id"]
+            self.assertEqual(created["title"], "First")
+
+            upd_body = b'{"title":"Updated","body":"Edited"}'
+            sock.sendall(
+                f"PUT /api/notes/{nid} HTTP/1.1\r\nHost: localhost\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(upd_body)}\r\n\r\n".encode()
+                + upd_body
+            )
+            st_u, _, _, b_u = recv_http_response(sock)
+            self.assertEqual(st_u, 200)
+            self.assertEqual(json.loads(b_u.decode("utf-8"))["title"], "Updated")
+
+            sock.sendall(f"GET /api/notes/{nid} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            st_g, _, _, b_g = recv_http_response(sock)
+            self.assertEqual(st_g, 200)
+            self.assertEqual(json.loads(b_g.decode("utf-8"))["body"], "Edited")
+
+            sock.sendall(f"DELETE /api/notes/{nid} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            st_d, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_d, 200)
+
+            sock.sendall(f"GET /api/notes/{nid} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            st_404, _, _, _ = recv_http_response(sock)
+            self.assertEqual(st_404, 404)
+
+            # 3. Server-rendered HTML form Web App (/app)
+            form_body = b"title=Demo+Note&body=From+HTML+Form"
+            sock.sendall(
+                f"POST /app HTTP/1.1\r\nHost: localhost\r\n"
+                f"Content-Type: application/x-www-form-urlencoded\r\n"
+                f"Content-Length: {len(form_body)}\r\n\r\n".encode()
+                + form_body
+            )
+            st_p, _, hdrs_p, _ = recv_http_response(sock)
+            self.assertEqual(st_p, 303)
+            self.assertEqual(hdrs_p.get("location"), "/app")
+
+            sock.sendall(b"GET /app HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            st_app, _, hdrs_app, body_app = recv_http_response(sock)
+            self.assertEqual(st_app, 200)
+            self.assertIn("text/html", hdrs_app.get("content-type", ""))
+            self.assertIn(b"Demo Note", body_app)
+
 
 class TestThreadPoolEngine(CoreStagesMixin, unittest.TestCase):
     server_mode = "threadpool"

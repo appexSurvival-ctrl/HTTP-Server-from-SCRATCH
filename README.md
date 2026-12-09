@@ -53,12 +53,16 @@ curl -v http://127.0.0.1:4221/echo/first http://127.0.0.1:4221/echo/second
 |---|---|---|
 | `GET`, `HEAD` | `/` | `200 OK` (serves Inspector HTML when `Accept: text/html` is sent) |
 | `GET`, `HEAD` | `/dashboard` | Serves the Inspector UI |
-| `GET` | `/ws` | Upgrades to RFC 6455 WebSocket (`101 Switching Protocols`) for live stats |
+| `GET`, `POST` | `/app` | Server-rendered HTML notes web app (`303` redirect on `POST`) |
+| `GET`, `HEAD` | `/ws` | Upgrades to RFC 6455 WebSocket (`101 Switching Protocols`) for live stats |
 | `GET`, `HEAD` | `/echo/<text>` | Returns `<text>` as `text/plain` (supports `gzip`) |
 | `GET`, `HEAD` | `/user-agent` | Echoes the request `User-Agent` header |
+| `GET`, `HEAD` | `/files/` | Serves `index.html` if present, or an HTML directory listing |
 | `GET`, `HEAD` | `/files/<name>` | Downloads file (`200`, `206` for `Range`, `304` on matching cache headers) |
 | `POST` | `/files/<name>` | Saves request body to `--directory` (`201 Created`) |
 | `DELETE` | `/files/<name>` | Deletes file from `--directory` (`200 OK` JSON) |
+| `GET`, `POST` | `/api/notes` | RESTful JSON list & create (`201 Created`) |
+| `GET`, `PUT`, `DELETE` | `/api/notes/<id>` | RESTful JSON read, update, and delete |
 | `GET`, `HEAD` | `/stream` | Streams sample chunks with `Transfer-Encoding: chunked` |
 | `GET`, `HEAD` | `/api/stats` | Returns JSON server metrics |
 | `GET`, `HEAD` | `/api/files` | Returns JSON file list in `--directory` |
@@ -84,13 +88,13 @@ python -m unittest test_server.py -v
 python demo.py
 ```
 
-`test_server.py` runs 36 tests covering all HTTP/1.1 stages, `ThreadPoolExecutor` and `selectors` engines, large-file streaming (`1.3 MB`), WebSocket `101` frames, rate limiting, multi-process workers, and TLS.
+`test_server.py` runs 38 tests covering all HTTP/1.1 stages, `ThreadPoolExecutor` and `selectors` engines, static index serving, RESTful `/api/notes` CRUD, `/app` HTML form web app, large-file streaming (`1.3 MB`), WebSocket `101` frames, rate limiting, multi-process workers, and TLS.
 
 ## Files
 
 - `server.py` - Socket server, HTTP/1.1 & WebSocket parser, cache, rate limiter, and engines
 - `dashboard.py` - Built-in HTML/JS diagnostic page
-- `test_server.py` - 36-test suite
+- `test_server.py` - 38-test suite
 - `demo.py` - End-to-end walkthrough and concurrency benchmark
 - `.github/workflows/ci.yml` - Automated test workflow on Linux and Windows
 - `LICENSE` - MIT License

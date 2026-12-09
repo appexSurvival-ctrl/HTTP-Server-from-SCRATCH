@@ -11,6 +11,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+import html
 import json
 import multiprocessing as mp
 import os
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Deque, Dict, List, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from dashboard import DASHBOARD_HTML
 
@@ -49,6 +50,7 @@ STATUS_REASONS = {
     200: "OK",
     201: "Created",
     206: "Partial Content",
+    303: "See Other",
     304: "Not Modified",
     400: "Bad Request",
     403: "Forbidden",
@@ -203,6 +205,46 @@ class _CachedFileEntry:
     etag: str
     last_modified: str
     gzip_data: Optional[bytes] = None
+
+
+class NotesStore:
+    """Thread-safe in-memory store backing both the /api/notes REST API and /app web app."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._items: OrderedDict[int, Dict[str, Any]] = OrderedDict()
+
+    def list_all(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._items.values())
+
+    def get(self, item_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._items.get(item_id)
+
+    def create(self, title: str, body: str = "") -> Dict[str, Any]:
+        with self._lock:
+            item_id = self._next_id
+            self._next_id += 1
+            item = {"id": item_id, "title": title, "body": body}
+            self._items[item_id] = item
+            return dict(item)
+
+    def update(self, item_id: int, title: Optional[str], body: Optional[str]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            item = self._items.get(item_id)
+            if item is None:
+                return None
+            if title is not None:
+                item["title"] = title
+            if body is not None:
+                item["body"] = body
+            return dict(item)
+
+    def delete(self, item_id: int) -> bool:
+        with self._lock:
+            return self._items.pop(item_id, None) is not None
 
 
 class FileCache:
@@ -664,17 +706,110 @@ def _matches_if_modified_since(ims_header: Optional[str], mtime_ns: int) -> bool
         return False
 
 
+def _render_notes_app_html(notes: List[Dict[str, Any]]) -> bytes:
+    items_html = "".join(
+        f"<li><strong>{html.escape(n['title'])}</strong>: {html.escape(n['body'])} "
+        f"<small>(#{n['id']})</small></li>"
+        for n in notes
+    ) or "<li>No notes yet. Add one below.</li>"
+    page = (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+        "<title>Notes Web App</title>"
+        "<style>body{font-family:Arial,sans-serif;max-width:640px;margin:32px auto;padding:0 16px;color:#222}"
+        "input,textarea{width:100%;padding:6px;margin:4px 0 10px;font-family:inherit}"
+        "button{padding:6px 14px;cursor:pointer}</style></head><body>"
+        "<h1>Notes Web App</h1>"
+        "<p>Server-rendered HTML form backed by raw Python sockets (no Flask).</p>"
+        "<form method='POST' action='/app'>"
+        "<label>Title<input name='title' required /></label>"
+        "<label>Body<textarea name='body' rows='2'></textarea></label>"
+        "<button type='submit'>Add Note</button></form>"
+        f"<h2>Saved Notes ({len(notes)})</h2><ul>{items_html}</ul>"
+        "<p><a href='/dashboard'>Back to Inspector</a></p>"
+        "</body></html>"
+    )
+    return page.encode("utf-8")
+
+
+def _render_dir_index_html(dir_path: Path, req_path: str) -> bytes:
+    prefix = req_path if req_path.endswith("/") else req_path + "/"
+    links = []
+    for entry in sorted(dir_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        name = entry.name + ("/" if entry.is_dir() else "")
+        links.append(f"<li><a href='{html.escape(prefix + entry.name)}'>{html.escape(name)}</a></li>")
+    body = (
+        f"<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Index of {html.escape(req_path)}</title></head>"
+        f"<body style='font-family:Arial,sans-serif;padding:24px'><h1>Index of {html.escape(req_path)}</h1>"
+        f"<ul>{''.join(links) or '<li>(empty)</li>'}</ul></body></html>"
+    )
+    return body.encode("utf-8")
+
+
+def _handle_notes_api(request: HttpRequest, path: str, notes: NotesStore, is_head: bool) -> HttpResponseData:
+    if path == "/api/notes":
+        if request.method in ("GET", "HEAD"):
+            return HttpResponseData(
+                200, json.dumps(notes.list_all()).encode("utf-8"), "application/json; charset=utf-8", is_head=is_head
+            )
+        if request.method == "POST":
+            try:
+                data = json.loads(request.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return HttpResponseData(400, b'{"error":"Invalid JSON"}', "application/json; charset=utf-8")
+            if not isinstance(data, dict) or not str(data.get("title", "")).strip():
+                return HttpResponseData(400, b'{"error":"Field title is required"}', "application/json; charset=utf-8")
+            created = notes.create(str(data["title"]).strip(), str(data.get("body", "")))
+            return HttpResponseData(201, json.dumps(created).encode("utf-8"), "application/json; charset=utf-8")
+        return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD, POST")])
+
+    raw_id = path[len("/api/notes/") :]
+    if not raw_id.isdigit():
+        return HttpResponseData(404, is_head=is_head)
+    note_id = int(raw_id)
+
+    if request.method in ("GET", "HEAD"):
+        item = notes.get(note_id)
+        if item is None:
+            return HttpResponseData(404, is_head=is_head)
+        return HttpResponseData(200, json.dumps(item).encode("utf-8"), "application/json; charset=utf-8", is_head=is_head)
+
+    if request.method == "PUT":
+        try:
+            data = json.loads(request.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return HttpResponseData(400, b'{"error":"Invalid JSON"}', "application/json; charset=utf-8")
+        if not isinstance(data, dict):
+            return HttpResponseData(400, b'{"error":"JSON object expected"}', "application/json; charset=utf-8")
+        updated = notes.update(
+            note_id,
+            str(data["title"]).strip() if "title" in data else None,
+            str(data["body"]) if "body" in data else None,
+        )
+        if updated is None:
+            return HttpResponseData(404)
+        return HttpResponseData(200, json.dumps(updated).encode("utf-8"), "application/json; charset=utf-8")
+
+    if request.method == "DELETE":
+        if not notes.delete(note_id):
+            return HttpResponseData(404)
+        return HttpResponseData(200, json.dumps({"deleted": note_id}).encode("utf-8"), "application/json; charset=utf-8")
+
+    return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD, PUT, DELETE")])
+
+
 def route_request(
     request: HttpRequest,
     files_dir: Optional[Path],
     cache: FileCache,
     metrics: ServerMetrics,
+    notes: Optional[NotesStore] = None,
 ) -> HttpResponseData:
     """Route an HttpRequest to the appropriate handler."""
     path = request.target.split("?", 1)[0]
     method = request.method
     is_head = method == "HEAD"
     effective_method = "GET" if is_head else method
+    notes_store = notes if notes is not None else NotesStore()
 
     if path == "/":
         if effective_method != "GET":
@@ -700,6 +835,24 @@ def route_request(
         items = list_files_metadata(files_dir)
         return HttpResponseData(200, json.dumps(items).encode("utf-8"), "application/json; charset=utf-8", is_head=is_head)
 
+    if path == "/api/notes" or path.startswith("/api/notes/"):
+        return _handle_notes_api(request, path, notes_store, is_head)
+
+    if path == "/app":
+        if effective_method == "GET":
+            return HttpResponseData(
+                200, _render_notes_app_html(notes_store.list_all()), "text/html; charset=utf-8", is_head=is_head
+            )
+        if method == "POST":
+            form = parse_qs(request.body.decode("utf-8", errors="replace"))
+            title = form.get("title", [""])[0].strip()
+            body = form.get("body", [""])[0]
+            if not title:
+                return HttpResponseData(400, b"Title is required", "text/plain")
+            notes_store.create(title, body)
+            return HttpResponseData(303, extra_headers=[("Location", "/app")])
+        return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD, POST")])
+
     if path == "/stream":
         if effective_method != "GET":
             return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD")])
@@ -722,15 +875,30 @@ def route_request(
         user_agent = request.headers.get("user-agent", "")
         return HttpResponseData(200, user_agent.encode("utf-8"), "text/plain", is_head=is_head)
 
-    if path.startswith("/files/"):
+    if path == "/files/" or path.startswith("/files/"):
         if files_dir is None:
             return HttpResponseData(404, is_head=is_head)
         filename = unquote(path[len("/files/") :])
+        if filename == "":
+            if effective_method != "GET":
+                return HttpResponseData(405, extra_headers=[("Allow", "GET, HEAD")])
+            index_file = files_dir / "index.html"
+            if index_file.is_file():
+                return HttpResponseData(200, index_file.read_bytes(), "text/html; charset=utf-8", is_head=is_head)
+            if files_dir.is_dir():
+                return HttpResponseData(200, _render_dir_index_html(files_dir, path), "text/html; charset=utf-8", is_head=is_head)
+            return HttpResponseData(404, is_head=is_head)
+
         file_path = resolve_safe_path(files_dir, filename)
         if file_path is None:
             return HttpResponseData(403, is_head=is_head)
 
         if effective_method == "GET":
+            if file_path.is_dir():
+                index_file = file_path / "index.html"
+                if index_file.is_file():
+                    return HttpResponseData(200, index_file.read_bytes(), "text/html; charset=utf-8", is_head=is_head)
+                return HttpResponseData(200, _render_dir_index_html(file_path, path), "text/html; charset=utf-8", is_head=is_head)
             if not file_path.is_file():
                 return HttpResponseData(404, is_head=is_head)
 
@@ -855,6 +1023,7 @@ def process_request(
     cache: FileCache,
     metrics: ServerMetrics,
     rate_limiter: RateLimiter,
+    notes: Optional[NotesStore] = None,
 ) -> Tuple[bytes, bool, Optional[Path]]:
     """Process one parsed HttpRequest through rate limiter, router, and serializer."""
     t0 = time.perf_counter()
@@ -872,7 +1041,7 @@ def process_request(
         return raw_resp, True, None
 
     close_conn = should_close_connection(request, requests_on_socket + 1)
-    resp_data = route_request(request, files_dir, cache, metrics)
+    resp_data = route_request(request, files_dir, cache, metrics, notes=notes)
     raw_resp, gzip_saved = build_response(
         resp_data,
         accept_encoding=request.headers.get("accept-encoding"),
@@ -939,6 +1108,7 @@ class HttpServer:
         self.max_workers = max_workers
         self.rate_limiter = RateLimiter(rate_limit)
         self.cache = FileCache()
+        self.notes = NotesStore()
         self.ssl_context: Optional[ssl.SSLContext] = None
         if tls_cert and tls_key:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1075,7 +1245,14 @@ class HttpServer:
                     break
 
                 raw_resp, close_conn, stream_path = process_request(
-                    request, client_ip, requests_handled, self.files_dir, self.cache, self.metrics, self.rate_limiter
+                    request,
+                    client_ip,
+                    requests_handled,
+                    self.files_dir,
+                    self.cache,
+                    self.metrics,
+                    self.rate_limiter,
+                    notes=self.notes,
                 )
                 conn.sendall(raw_resp)
                 if stream_path is not None:
@@ -1259,6 +1436,7 @@ class HttpServer:
                     self.cache,
                     self.metrics,
                     self.rate_limiter,
+                    notes=self.notes,
                 )
                 state.out_buf.extend(raw_resp)
                 if stream_path is not None:
