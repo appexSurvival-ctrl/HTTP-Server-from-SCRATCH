@@ -21,6 +21,7 @@ from server import (
     MAX_BODY_BYTES,
     MAX_HEADER_BYTES,
     MultiProcessHttpServer,
+    NotesStore,
     RateLimiter,
     WS_GUID,
     parse_args,
@@ -258,6 +259,9 @@ class CoreStagesMixin:
             self.assertIn("text/html", hdrs.get("content-type", ""))
             self.assertIn(b"HTTP/1.1 Server Inspector", body)
             self.assertIn(b'hdrLines.join("\\n")', body)
+            self.assertIn(b"function escapeHtml(", body)
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("x-frame-options"), "DENY")
 
             # Static web MIME types
             sock.sendall(b"GET /files/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -710,8 +714,50 @@ class TestHardeningAndTLS(unittest.TestCase):
         pruned = limiter.prune_stale(cutoff=1e18)
         self.assertEqual(pruned, 2)
 
-        args = parse_args(["--port", "9090", "--mode", "selector", "--processes", "2", "--rate-limit", "50", "--access-log"])
-        self.assertEqual((args.port, args.mode, args.processes, args.rate_limit, args.access_log), (9090, "selector", 2, 50, True))
+        args = parse_args(["--port", "9090", "--mode", "selector", "--processes", "2", "--rate-limit", "50", "--access-log", "--auth-token", "secret123"])
+        self.assertEqual(
+            (args.port, args.mode, args.processes, args.rate_limit, args.access_log, args.auth_token),
+            (9090, "selector", 2, 50, True, "secret123"),
+        )
+
+    def test_auth_token_401_and_notes_store_cap(self) -> None:
+        store = NotesStore(max_entries=2)
+        store.create("n1", "a")
+        store.create("n2", "b")
+        store.create("n3", "c")
+        self.assertEqual([n["title"] for n in store.list_all()], ["n2", "n3"])
+
+        srv = HttpServer(host="127.0.0.1", port=0, mode="selector", auth_token="top-secret")
+        port = srv.start()
+        try:
+            # Read routes stay open
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.sendall(b"GET /api/notes HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                st, _, _, _ = recv_http_response(sock)
+                self.assertEqual(st, 200)
+
+                # Mutating route without token -> 401
+                body = b'{"title":"hacked"}'
+                sock.sendall(
+                    f"POST /api/notes HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                st_401, _, hdrs_401, _ = recv_http_response(sock)
+                self.assertEqual(st_401, 401)
+                self.assertEqual(hdrs_401.get("www-authenticate"), "Bearer")
+
+            # Valid Bearer token -> 201
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                body = b'{"title":"authed"}'
+                sock.sendall(
+                    f"POST /api/notes HTTP/1.1\r\nHost: localhost\r\n"
+                    f"Authorization: Bearer top-secret\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                st_201, _, _, _ = recv_http_response(sock)
+                self.assertEqual(st_201, 201)
+        finally:
+            srv.stop()
 
     def test_multiprocess_worker_server(self) -> None:
         srv = MultiProcessHttpServer(host="127.0.0.1", port=0, mode="selector", processes=2)

@@ -15,7 +15,7 @@ An HTTP/1.1 server built directly on raw Python TCP sockets (`socket`, `selector
 - `ETag`, `Last-Modified`, `If-None-Match` / `If-Modified-Since` (`304 Not Modified`), `HEAD`, and `Range` byte slices (`206 Partial Content` / `416`)
 - `64`-entry LRU cache (with cached pre-compressed gzip variant) for files up to `1 MB`, and `sendfile()` / `64 KB` streaming for files over `1 MB`
 - `Transfer-Encoding: chunked` request decoding, chunked `/stream` responses, and `Expect: 100-continue`
-- RFC 9112 `Host` enforcement (`400`), `16 KB` header limit (`431`), `10 MB` body limit (`413`), sliding-window per-IP rate limiting (`429`), and optional HTTPS/TLS (`--tls-cert`, `--tls-key`)
+- RFC 9112 `Host` enforcement (`400`), `16 KB` header limit (`431`), `10 MB` body limit (`413`), `10s` Slowloris header-read timeout, security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`), sliding-window per-IP rate limiting (`429`), optional `--auth-token` (`401`), and optional HTTPS/TLS (`--tls-cert`, `--tls-key`)
 - Built-in local inspector UI (`GET /dashboard`, or `GET /` from a browser) updated live over RFC 6455 WebSockets (`GET /ws` -> `101 Switching Protocols`)
 
 ## Quick Start
@@ -80,6 +80,7 @@ curl -v http://127.0.0.1:4221/echo/first http://127.0.0.1:4221/echo/second
 | `--rate-limit` | `0` | Max requests per second per IP (`0` disables) |
 | `--tls-cert`, `--tls-key` | `None` | PEM certificate and key paths for HTTPS |
 | `--access-log` | `False` | Print request logs to stdout |
+| `--auth-token` | `None` | Require `Authorization: Bearer` or `X-API-Key` on write routes (`401`) |
 
 ## Tests & Benchmark
 
@@ -88,13 +89,13 @@ python -m unittest test_server.py -v
 python demo.py
 ```
 
-`test_server.py` runs 38 tests covering all HTTP/1.1 stages, `ThreadPoolExecutor` and `selectors` engines, static index serving, RESTful `/api/notes` CRUD, `/app` HTML form web app, large-file streaming (`1.3 MB`), WebSocket `101` frames, rate limiting, multi-process workers, and TLS.
+`test_server.py` runs 39 tests covering all HTTP/1.1 stages, `ThreadPoolExecutor` and `selectors` engines, static index serving, RESTful `/api/notes` CRUD, `/app` HTML form web app, large-file streaming (`1.3 MB`), WebSocket `101` frames, rate limiting, bearer auth, security headers, multi-process workers, and TLS.
 
 ## Files
 
 - `server.py` - Socket server, HTTP/1.1 & WebSocket parser, cache, rate limiter, and engines
 - `dashboard.py` - Built-in HTML/JS diagnostic page
-- `test_server.py` - 38-test suite
+- `test_server.py` - 39-test suite
 - `demo.py` - End-to-end walkthrough and concurrency benchmark
 - `.github/workflows/ci.yml` - Automated test workflow on Linux and Windows
 - `LICENSE` - MIT License

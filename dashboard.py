@@ -203,6 +203,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 
   <script>
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function formatWireResponse(method, path, res, bodyText) {
       const hdrLines = [];
       res.headers.forEach((v, k) => hdrLines.push(`${k}: ${v}`));
@@ -287,8 +296,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         files.map(f => {
           const safe = encodeURIComponent(f.name);
           return `<tr>
-            <td><strong>${f.name}</strong></td>
-            <td>${f.size} B (${f.mime_type})</td>
+            <td><strong>${escapeHtml(f.name)}</strong></td>
+            <td>${escapeHtml(f.size)} B (${escapeHtml(f.mime_type)})</td>
             <td>
               <button onclick="downloadFile(false, decodeURIComponent('${safe}'))">Open</button>
               <button class="danger" onclick="deleteFile(decodeURIComponent('${safe}'))">Delete</button>
@@ -313,9 +322,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const rows = (data.recent_requests || []).slice().reverse().map(item => {
         const cls = item.status < 300 ? "ok" : (item.status < 400 ? "warn" : "err");
         return `<tr>
-          <td>${item.method} ${item.path}</td>
-          <td>${item.bytes} B / ${item.latency_ms} ms</td>
-          <td class="${cls}">${item.status}</td>
+          <td>${escapeHtml(item.method)} ${escapeHtml(item.path)}</td>
+          <td>${escapeHtml(item.bytes)} B / ${escapeHtml(item.latency_ms)} ms</td>
+          <td class="${cls}">${escapeHtml(item.status)}</td>
         </tr>`;
       }).join("");
       feed.innerHTML = rows || '<tr><td colspan="3">No requests yet.</td></tr>';

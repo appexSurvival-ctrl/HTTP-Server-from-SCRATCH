@@ -11,6 +11,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+import hmac
 import html
 import json
 import multiprocessing as mp
@@ -37,9 +38,11 @@ DEFAULT_PORT = 4221
 BUFFER_SIZE = 4096
 STREAM_CHUNK_SIZE = 65536
 SOCKET_TIMEOUT_SECONDS = 30.0
+HEADER_READ_TIMEOUT_SECONDS = 10.0
 MAX_HEADER_BYTES = 16 * 1024
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_KEEPALIVE_REQUESTS = 100
+MAX_NOTES_ENTRIES = 500
 CACHE_MAX_ENTRIES = 64
 CACHE_MAX_FILE_BYTES = 1024 * 1024
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -53,9 +56,11 @@ STATUS_REASONS = {
     303: "See Other",
     304: "Not Modified",
     400: "Bad Request",
+    401: "Unauthorized",
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
+    408: "Request Timeout",
     413: "Payload Too Large",
     416: "Range Not Satisfiable",
     429: "Too Many Requests",
@@ -208,10 +213,11 @@ class _CachedFileEntry:
 
 
 class NotesStore:
-    """Thread-safe in-memory store backing both the /api/notes REST API and /app web app."""
+    """Thread-safe bounded in-memory store backing /api/notes and /app."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_entries: int = MAX_NOTES_ENTRIES) -> None:
         self._lock = threading.Lock()
+        self._max_entries = max(1, max_entries)
         self._next_id = 1
         self._items: OrderedDict[int, Dict[str, Any]] = OrderedDict()
 
@@ -229,6 +235,8 @@ class NotesStore:
             self._next_id += 1
             item = {"id": item_id, "title": title, "body": body}
             self._items[item_id] = item
+            if len(self._items) > self._max_entries:
+                self._items.popitem(last=False)
             return dict(item)
 
     def update(self, item_id: int, title: Optional[str], body: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -608,7 +616,12 @@ def build_response(
 ) -> Tuple[bytes, int]:
     """Serialize an HttpResponseData into wire bytes and return (raw_bytes, gzip_bytes_saved)."""
     reason = STATUS_REASONS.get(resp.status_code, "Unknown")
-    headers: List[Tuple[str, str]] = [("Date", formatdate(usegmt=True)), *resp.extra_headers]
+    headers: List[Tuple[str, str]] = [
+        ("Date", formatdate(usegmt=True)),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        *resp.extra_headers,
+    ]
     gzip_saved = 0
 
     if resp.stream_file_path is not None:
@@ -644,7 +657,11 @@ def build_response(
         headers.append(("Keep-Alive", f"timeout={int(SOCKET_TIMEOUT_SECONDS)}, max={MAX_KEEPALIVE_REQUESTS}"))
 
     status_line = f"HTTP/1.1 {resp.status_code} {reason}\r\n"
-    header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers)
+    safe_headers = [
+        (k.replace("\r", "").replace("\n", ""), v.replace("\r", "").replace("\n", ""))
+        for k, v in headers
+    ]
+    header_lines = "".join(f"{k}: {v}\r\n" for k, v in safe_headers)
     head = (status_line + header_lines + "\r\n").encode("ascii")
     return head + wire_body, gzip_saved
 
@@ -1015,6 +1032,29 @@ def should_close_connection(request: HttpRequest, requests_handled: int) -> bool
     return False
 
 
+def _is_authorized(request: HttpRequest, auth_token: Optional[str]) -> bool:
+    """Verify Bearer or X-API-Key token when auth_token is configured."""
+    if not auth_token:
+        return True
+    path = request.target.split("?", 1)[0]
+    requires_auth = (
+        request.method in ("POST", "PUT", "DELETE")
+        and (path.startswith("/files/") or path == "/api/notes" or path.startswith("/api/notes/") or path == "/app")
+    )
+    if not requires_auth:
+        return True
+
+    auth_hdr = request.headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        candidate = auth_hdr[7:].strip()
+        if hmac.compare_digest(candidate, auth_token):
+            return True
+    api_key = request.headers.get("x-api-key", "").strip()
+    if api_key and hmac.compare_digest(api_key, auth_token):
+        return True
+    return False
+
+
 def process_request(
     request: HttpRequest,
     client_ip: str,
@@ -1024,8 +1064,9 @@ def process_request(
     metrics: ServerMetrics,
     rate_limiter: RateLimiter,
     notes: Optional[NotesStore] = None,
+    auth_token: Optional[str] = None,
 ) -> Tuple[bytes, bool, Optional[Path]]:
-    """Process one parsed HttpRequest through rate limiter, router, and serializer."""
+    """Process one parsed HttpRequest through rate limiter, auth, router, and serializer."""
     t0 = time.perf_counter()
     path = request.target.split("?", 1)[0]
     if not rate_limiter.allow(client_ip):
@@ -1038,6 +1079,18 @@ def process_request(
         raw_resp, _ = build_response(resp_data, close_connection=True)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         metrics.on_request(request.method, path, 429, client_ip, requests_on_socket > 0, len(raw_resp), latency_ms)
+        return raw_resp, True, None
+
+    if not _is_authorized(request, auth_token):
+        resp_data = HttpResponseData(
+            401,
+            b"Unauthorized",
+            "text/plain",
+            extra_headers=[("WWW-Authenticate", "Bearer")],
+        )
+        raw_resp, _ = build_response(resp_data, close_connection=True)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        metrics.on_request(request.method, path, 401, client_ip, requests_on_socket > 0, len(raw_resp), latency_ms)
         return raw_resp, True, None
 
     close_conn = should_close_connection(request, requests_on_socket + 1)
@@ -1079,6 +1132,7 @@ class _SelectorClientState:
         self.is_websocket = False
         self.ws_last_version = -1
         self.stream_file: Optional[BinaryIO] = None
+        self.header_started_at: Optional[float] = None
         self.last_active = time.monotonic()
 
 
@@ -1096,6 +1150,7 @@ class HttpServer:
         tls_cert: Optional[str | Path] = None,
         tls_key: Optional[str | Path] = None,
         access_log: bool = False,
+        auth_token: Optional[str] = None,
         _existing_socket: Optional[socket.socket] = None,
     ) -> None:
         if mode not in ("threadpool", "selector"):
@@ -1109,6 +1164,7 @@ class HttpServer:
         self.rate_limiter = RateLimiter(rate_limit)
         self.cache = FileCache()
         self.notes = NotesStore()
+        self.auth_token = auth_token
         self.ssl_context: Optional[ssl.SSLContext] = None
         if tls_cert and tls_key:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1253,6 +1309,7 @@ class HttpServer:
                     self.metrics,
                     self.rate_limiter,
                     notes=self.notes,
+                    auth_token=self.auth_token,
                 )
                 conn.sendall(raw_resp)
                 if stream_path is not None:
@@ -1306,7 +1363,10 @@ class HttpServer:
                             st.ws_last_version = cur_ver
                             st.out_buf.extend(encode_ws_frame(0x1, build_ws_payload(self.metrics, self.files_dir)))
                             sel.modify(st.conn, selectors.EVENT_READ | selectors.EVENT_WRITE, data=st)
-                    elif now - st.last_active > SOCKET_TIMEOUT_SECONDS:
+                    elif (
+                        st.header_started_at is not None
+                        and now - st.header_started_at > HEADER_READ_TIMEOUT_SECONDS
+                    ) or (now - st.last_active > SOCKET_TIMEOUT_SECONDS):
                         self._selector_close(sel, states, st)
         finally:
             for st in list(states.values()):
@@ -1394,6 +1454,8 @@ class HttpServer:
                 return
             state.in_buf.extend(chunk)
             state.last_active = time.monotonic()
+            if not state.is_websocket and state.header_started_at is None and b"\r\n\r\n" not in state.in_buf:
+                state.header_started_at = state.last_active
 
         def queue_100() -> None:
             if not state.sent_100_continue:
@@ -1428,6 +1490,7 @@ class HttpServer:
                     break
 
                 state.sent_100_continue = False
+                state.header_started_at = None
                 raw_resp, close_conn, stream_path = process_request(
                     req,
                     state.client_ip,
@@ -1437,6 +1500,7 @@ class HttpServer:
                     self.metrics,
                     self.rate_limiter,
                     notes=self.notes,
+                    auth_token=self.auth_token,
                 )
                 state.out_buf.extend(raw_resp)
                 if stream_path is not None:
@@ -1555,6 +1619,7 @@ def _run_worker_process(
     tls_cert: Optional[str],
     tls_key: Optional[str],
     access_log: bool,
+    auth_token: Optional[str],
     stop_event: Any,
 ) -> None:
     srv = HttpServer(
@@ -1565,6 +1630,7 @@ def _run_worker_process(
         tls_cert=tls_cert,
         tls_key=tls_key,
         access_log=access_log,
+        auth_token=auth_token,
         _existing_socket=shared_sock,
     )
     srv.start()
@@ -1592,6 +1658,7 @@ class MultiProcessHttpServer:
         tls_cert: Optional[str | Path] = None,
         tls_key: Optional[str | Path] = None,
         access_log: bool = False,
+        auth_token: Optional[str] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -1603,6 +1670,7 @@ class MultiProcessHttpServer:
         self.tls_cert = str(tls_cert) if tls_cert else None
         self.tls_key = str(tls_key) if tls_key else None
         self.access_log = access_log
+        self.auth_token = auth_token
         self._ctx = mp.get_context("spawn")
         self._stop_event = self._ctx.Event()
         self._server_socket: Optional[socket.socket] = None
@@ -1628,6 +1696,7 @@ class MultiProcessHttpServer:
                     self.tls_cert,
                     self.tls_key,
                     self.access_log,
+                    self.auth_token,
                     self._stop_event,
                 ),
                 daemon=True,
@@ -1682,6 +1751,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--tls-cert", default=None, help="Optional TLS certificate PEM path for HTTPS")
     parser.add_argument("--tls-key", default=None, help="Optional TLS private key PEM path for HTTPS")
     parser.add_argument("--access-log", action="store_true", help="Print per-request access logs")
+    parser.add_argument("--auth-token", default=None, help="Require Bearer / X-API-Key token on write routes")
     return parser.parse_args(argv)
 
 
@@ -1701,6 +1771,7 @@ def main() -> None:
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,
             access_log=args.access_log,
+            auth_token=args.auth_token,
         )
     else:
         server = HttpServer(
@@ -1713,6 +1784,7 @@ def main() -> None:
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,
             access_log=args.access_log,
+            auth_token=args.auth_token,
         )
     server.serve_forever()
 
